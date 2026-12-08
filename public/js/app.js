@@ -89,6 +89,10 @@ function imgFail(img) {
   const box = img.closest(".card__img, .detail__poster, .histrow__poster, .calcard__poster, .castcard__ph, .poster") || img.parentElement;
   if (box) box.classList.add("is-empty");
   img.remove();
+  if (box?.classList.contains("manga-pages") && !box.querySelector("img")) {
+    const source = box.dataset.source || "";
+    box.innerHTML = `<div class="empty"><h2>Pages blocked</h2><p>This issue's image host refused the request.</p>${source ? `<a class="btn btn--ghost" href="${esc(source)}" target="_blank" rel="noopener">Open source</a>` : ""}</div>`;
+  }
 }
 
 document.addEventListener("error", (e) => {
@@ -3860,7 +3864,7 @@ async function viewReadContent(params) {
         <div class="reader-top__title"><span>${esc(info?.title || content.title || "")}</span><strong>${esc(content.title || `Chapter ${chapter}`)}</strong></div>
         <div class="reader-nav">${prev ? `<a href="${chapterHref(prev)}">Previous</a>` : ""}${next ? `<a href="${chapterHref(next)}">Next</a>` : ""}</div>
       </header>
-      ${isManga ? `<div class="manga-pages">${pages.map((image, i) => `<img src="${readImage(image)}" alt="Page ${i + 1}" loading="${i < 2 ? "eager" : "lazy"}" decoding="async" />`).join("") || `<div class="empty"><h2>No pages returned</h2><p>This chapter may only be available on the publisher's site.</p>${info?.url ? `<a class="btn btn--ghost" href="${esc(info.url)}" target="_blank" rel="noopener">Open source</a>` : ""}</div>`}</div>` :
+      ${isManga ? `<div class="manga-pages" data-source="${esc(info?.url || "")}">${pages.map((image, i) => `<img src="${readImage(image)}" alt="Page ${i + 1}" loading="${i < 2 ? "eager" : "lazy"}" decoding="async" />`).join("") || `<div class="empty"><h2>No pages returned</h2><p>This chapter may only be available on the publisher's site.</p>${info?.url ? `<a class="btn btn--ghost" href="${esc(info.url)}" target="_blank" rel="noopener">Open source</a>` : ""}</div>`}</div>` :
         `<article class="reader-body wrap"><h1>${esc(content.title || `Chapter ${chapter}`)}</h1><div class="reader-prose">${(content.paragraphs || []).map((p) => `<p>${esc(p)}</p>`).join("")}</div></article>`}
       <footer class="reader-bottom wrap">
         ${prev ? `<a class="btn btn--ghost btn--sm" href="${chapterHref(prev)}">← Previous</a>` : "<span></span>"}
