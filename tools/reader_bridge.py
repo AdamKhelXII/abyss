@@ -614,6 +614,186 @@ def xoxo_content(slug: str, chapter):
 
 
 # ---------------------------------------------------------------------------
+# WeebCentral (large English manga/manhwa library)
+# ---------------------------------------------------------------------------
+
+WEEB = "https://weebcentral.com"
+
+
+def weeb_parse_cards(document):
+    items = []
+    for link in document.select("article > section > a"):
+        href = link.get("href", "")
+        match = re.search(r"/series/([^/]+)/([^/?#]+)", href)
+        if not match:
+            continue
+        image = link.select_one("img")
+        title_node = link.select_one("div:not([class]):last-child")
+        items.append({
+            "id": f"{match.group(1)}/{match.group(2)}",
+            "title": (title_node.get_text(" ", strip=True) if title_node else match.group(2).replace("-", " ")).strip(),
+            "url": href,
+            "cover": (image.get("src") or image.get("data-src") or "") if image else "",
+            "author": "", "meta": "Manga · English", "type": "Manga", "lang": "en",
+        })
+    return items
+
+
+def weeb_search(q: str, page: int = 1):
+    params = {"text": q, "limit": 32, "offset": (page - 1) * 32, "display_mode": "Full Display", "sort": "Popularity"}
+    html = fetch(f"{WEEB}/search/data", headers=HTML_HEADERS, params=params)
+    soup = BeautifulSoup(html, "html.parser")
+    return {"items": weeb_parse_cards(soup), "page": page, "hasMore": bool(soup.select_one("button"))}
+
+
+def weeb_catalog(list_name: str, page: int = 1):
+    sort = "Latest Updates" if list_name == "latest" else "Popularity"
+    params = {"limit": 32, "offset": (page - 1) * 32, "display_mode": "Full Display", "sort": sort}
+    html = fetch(f"{WEEB}/search/data", headers=HTML_HEADERS, params=params)
+    soup = BeautifulSoup(html, "html.parser")
+    return {"items": weeb_parse_cards(soup), "page": page, "hasMore": bool(soup.select_one("button"))}
+
+
+def weeb_info(id_or_url: str):
+    path = str(id_or_url)
+    if path.startswith("http"):
+        path = urlparse(path).path
+    if not path.startswith("/series/"):
+        parts = path.strip("/").split("/")
+        path = "/series/" + "/".join(parts[-2:]) if len(parts) >= 2 else "/series/" + path.strip("/")
+    parts = path.strip("/").split("/")
+    series_id = parts[1] if len(parts) > 1 else parts[-1]
+    slug = parts[2] if len(parts) > 2 else ""
+    url = WEEB + path
+    html = fetch(url)
+    soup = BeautifulSoup(html, "html.parser")
+    title = text_of(soup.select_one("h1")) or slug.replace("-", " ")
+    image = soup.select_one("section[x-data] img")
+    cover = (image.get("src") or image.get("data-src") or "") if image else ""
+    desc = ""
+    for li in soup.select("li"):
+        label = text_of(li.select_one("strong"))
+        if "Description" in label:
+            desc = text_of(li.select_one("p")) or li.get_text(" ", strip=True).replace(label, "", 1).strip()
+            break
+    chapters = []
+    chapter_html = fetch(f"{WEEB}/series/{series_id}/full-chapter-list")
+    chapter_soup = BeautifulSoup(chapter_html, "html.parser")
+    rows = chapter_soup.select("div[x-data] > a")
+    for index, link in enumerate(rows):
+        chapter_title = text_of(link.select_one("span.flex > span")) or text_of(link)
+        href = link.get("href", "")
+        number_match = re.search(r"(?:chapter[-/]?)([\d.]+)", href, re.I) or re.search(r"([\d.]+)", chapter_title)
+        chapters.append({
+            "id": href, "number": number_match.group(1) if number_match else str(index + 1),
+            "title": chapter_title, "url": href,
+        })
+    chapters.reverse()
+    return {
+        "kind": "manga", "source": "weebcentral", "id": f"{series_id}/{slug}", "title": title, "author": "",
+        "cover": cover, "description": desc, "genres": ["Manga"], "status": "", "type": "Manga",
+        "url": url, "chapters": chapters, "chapterCount": len(chapters), "lang": "en",
+    }
+
+
+def weeb_content(id_or_url: str, chapter):
+    chapter_url = chapter if str(chapter).startswith("http") else WEEB + "/" + str(chapter).lstrip("/")
+    html = fetch(chapter_url.rstrip("/") + "/images", headers=HTML_HEADERS,
+                 params={"is_prev": "False", "reading_style": "long_strip"})
+    soup = BeautifulSoup(html, "html.parser")
+    images = []
+    for image in soup.select("#chapter-images img, section[x-data~=scroll] > img, img[alt^='Page']"):
+        src = image.get("src") or image.get("data-src")
+        if src:
+            images.append(src)
+    return {"kind": "manga", "source": "weebcentral", "id": id_or_url, "chapter": chapter,
+            "title": "", "paragraphs": [], "images": images}
+
+
+# ---------------------------------------------------------------------------
+# Catalog browsing
+# ---------------------------------------------------------------------------
+
+def catalog(source: str, list_name: str, page: int = 1, lang: str = "en"):
+    if source == "weebcentral":
+        return weeb_catalog(list_name, page)
+    if source == "mangaswat":
+        endpoint = "series/releases/" if list_name == "latest" else "series/"
+        params = {"page_size": 24, "page": page}
+        if list_name != "latest":
+            params["order_by"] = "-followers_count"
+        data = fetch(f"{SWAT}/{endpoint}", headers=SWAT_HEADERS, params=params, json_mode=True)
+        items = []
+        for row in data.get("results", []):
+            poster = row.get("poster") or {}
+            items.append({
+                "id": str(row.get("id")), "title": row.get("title", ""),
+                "url": f"https://appswat.com/series/{row.get('id')}/{row.get('slug', '')}",
+                "cover": poster.get("medium") or poster.get("thumbnail") or "",
+                "author": "", "meta": "Manhwa · العربية", "type": "Manga", "lang": "ar",
+            })
+        return {"items": items, "page": page, "hasMore": bool(data.get("next"))}
+    if source == "mangadex":
+        orders = {
+            "latest": ("order[latestUploadedChapter]", "desc"),
+            "popular": ("order[followedCount]", "desc"),
+            "rating": ("order[rating]", "desc"),
+        }
+        params = [("limit", "24"), ("offset", str((page - 1) * 24)), ("includes[]", "cover_art"),
+                  ("availableTranslatedLanguage[]", lang), ("contentRating[]", "safe"), ("contentRating[]", "suggestive")]
+        if list_name in orders:
+            params.append(orders[list_name])
+        for original, key in (("manga", "ja"), ("manhwa", "ko"), ("manhua", "zh"), ("comics", "en")):
+            if list_name == original:
+                params.append(("originalLanguage[]", key))
+        data = fetch(f"{MD}/manga", headers=JSON_HEADERS, params=params, json_mode=True)
+        items = []
+        for row in data.get("data", []):
+            attrs = row.get("attributes") or {}
+            titles = attrs.get("title") or {}
+            title = titles.get(lang) or titles.get("en") or next(iter(titles.values()), "")
+            cover = ""
+            for rel in row.get("relationships", []):
+                if rel.get("type") == "cover_art":
+                    cover = f"https://uploads.mangadex.org/covers/{row['id']}/{rel.get('attributes', {}).get('fileName', '')}"
+            items.append({
+                "id": row.get("id"), "title": title, "url": f"https://mangadex.org/title/{row.get('id')}",
+                "cover": cover, "author": "", "type": "Comic" if attrs.get("originalLanguage") == "en" else "Manga",
+                "meta": f"{attrs.get('originalLanguage', '').upper()} · {attrs.get('status', '')}", "lang": lang,
+            })
+        return {"items": items, "page": page, "hasMore": len(items) >= 24}
+    if source == "xoxocomics":
+        sort = {"popular": "views", "latest": "updated"}.get(list_name, "")
+        params = {"page": page}
+        if sort:
+            params["sort"] = sort
+        html = fetch(f"{XOXO}/comic-list", headers=HTML_HEADERS, params=params)
+        soup = BeautifulSoup(html, "html.parser")
+        items = []
+        for card in (soup.select(".items .item") or soup.select(".box_tootip")):
+            link = card.select_one("a[href*='/comic/']")
+            if not link:
+                continue
+            href = link.get("href", "")
+            slug = urlparse(href).path.rstrip("/").split("/")[-1]
+            image = card.select_one("img[data-original],img[src]")
+            cover = (image.get("data-original") or image.get("src") or "") if image else ""
+            if cover.startswith("data:"):
+                cover = ""
+            title = text_of(card.select_one(".title")) or (link.get("title") or text_of(link))
+            items.append({"id": slug, "title": title.replace(" Comic", "").strip(),
+                          "url": href, "cover": cover, "author": "", "meta": "Comic · English", "type": "Comic", "lang": "en"})
+        return {"items": items[:24], "page": page, "hasMore": len(items) >= 24}
+    if source == "mangakakalot":
+        index = build_kaka_index()
+        start = (page - 1) * 24
+        rows = index[start:start + 24]
+        return {"items": [{"id": r["s"], "title": r["t"], "url": f"{KAKA}/manga/{r['s']}", "cover": "",
+                           "author": "", "meta": "Manga · English", "type": "Manga", "lang": "en"} for r in rows],
+                "page": page, "hasMore": start + 24 < len(index), "total": len(index)}
+    raise ValueError("Unknown catalog source")
+
+# ---------------------------------------------------------------------------
 # Classics — Project Gutenberg (English) and Shamela (Arabic)
 # ---------------------------------------------------------------------------
 
@@ -783,18 +963,21 @@ def shamela_content(book_id: str, chapter):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["search", "info", "chapters", "content"])
+    parser.add_argument("command", choices=["search", "info", "chapters", "content", "catalog"])
     parser.add_argument("--kind", default="")
     parser.add_argument("--source", default="")
     parser.add_argument("--q", default="")
     parser.add_argument("--id", default="")
     parser.add_argument("--chapter", default="")
+    parser.add_argument("--list", default="popular")
     parser.add_argument("--lang", default="en")
     parser.add_argument("--page", type=int, default=1)
     args = parser.parse_args()
     source = args.source
     command = args.command
-    if command == "search":
+    if command == "catalog":
+        result = catalog(source, args.list, args.page, args.lang)
+    elif command == "search":
         kind = args.kind or ("classic" if source in {"gutenberg", "shamela"} else "manga")
         if source == "novelphoenix" or kind == "novel":
             result = novelphoenix_search(args.q, args.page)
@@ -804,6 +987,8 @@ def main():
             result = mangalek_search(args.q, args.page)
         elif source == "xoxocomics":
             result = xoxo_search(args.q, args.page)
+        elif source == "weebcentral":
+            result = weeb_search(args.q, args.page)
         elif source == "mangadex":
             result = md_search(args.q, args.page, args.lang)
         elif source == "gutenberg":
@@ -821,6 +1006,8 @@ def main():
             result = mangalek_info(args.id)
         elif source == "xoxocomics":
             result = xoxo_info(args.id)
+        elif source == "weebcentral":
+            result = weeb_info(args.id)
         elif source == "mangadex":
             result = md_info(args.id, args.lang)
         elif source == "gutenberg":
@@ -839,6 +1026,8 @@ def main():
             result = {"chapters": mangalek_info(args.id)["chapters"]}
         elif source == "xoxocomics":
             result = {"chapters": xoxo_chapters(args.id)}
+        elif source == "weebcentral":
+            result = {"chapters": weeb_info(args.id)["chapters"]}
         elif source == "mangadex":
             result = {"chapters": md_chapters(args.id, args.lang)}
         elif source == "gutenberg":
@@ -856,6 +1045,8 @@ def main():
             result = mangalek_content(args.id, args.chapter)
         elif source == "xoxocomics":
             result = xoxo_content(args.id, args.chapter)
+        elif source == "weebcentral":
+            result = weeb_content(args.id, args.chapter)
         elif source == "mangadex":
             result = md_content(args.id, args.chapter)
         elif source == "gutenberg":

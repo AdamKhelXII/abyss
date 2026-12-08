@@ -96,7 +96,7 @@ IMDb trailers, not episodes, so it was disabled too.
 ABYSS now has a native reading library at `#/read`, with no iframe and no external Folio app. Everything runs through ABYSS's own server and `tools/reader_bridge.py`.
 
 - **Novels** — search, metadata, chapter lists and chapter text from NovelPhoenix.
-- **Manga / manhwa** — MangaSwat (Arabic, API), MangaKakalot (English, sitemap index + JSON chapters) and MangaDex (multilingual fallback).
+- **Manga / manhwa** — WeebCentral (large English library), MangaKakalot (120k-title index), MangaSwat (Arabic API) and MangaDex (multilingual fallback).
 - **Comics** — XOXO Comics for Western comics (DC/Marvel/indie) plus MangaDex as a fallback.
 - **Classics** — Project Gutenberg for public-domain world literature and Shamela for Arabic heritage books.
 - **Manga Lek** — its WordPress search is reachable, but the image CDN currently answers Cloudflare/403 for server and browser reads, so it is kept as a disabled adapter until the challenge can be solved reliably. Arabic manga uses MangaSwat.

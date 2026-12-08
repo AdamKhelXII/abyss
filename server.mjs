@@ -1886,7 +1886,7 @@ async function cachedReader(key, args, timeout = 90000) {
 
 const READER_SOURCES = {
   novel: new Set(["novelphoenix"]),
-  manga: new Set(["mangakakalot", "mangaswat", "mangadex", "mangalek"]),
+  manga: new Set(["mangakakalot", "mangaswat", "mangadex", "mangalek", "weebcentral"]),
   comic: new Set(["mangadex", "xoxocomics"]),
   classic: new Set(["gutenberg", "shamela"]),
 };
@@ -3577,6 +3577,9 @@ const server = http.createServer(async (req, res) => {
         /(^|\.)mangalekpro\.com$/.test(host) || /(^|\.)manga-spark\.com$/.test(host) ||
         /(^|\.)like-manga\.net$/.test(host) ||
         /(^|\.)xoxocomic\.com$/.test(host) ||
+        /(^|\.)weebcentral\.com$/.test(host) ||
+        /(^|\.)compsci88\.com$/.test(host) ||
+        /(^|\.)lastation\.us$/.test(host) ||
         /(^|\.)novelphoenix\.com$/.test(host) ||
         /(^|\.)comick\.(pictures|dev|io)$/.test(host) || /(^|\.)shamela\.ws$/.test(host) ||
         /(^|\.)gutenberg\.org$/.test(host);
@@ -3585,10 +3588,12 @@ const server = http.createServer(async (req, res) => {
         host.includes("2xstorage") ? "https://www.mangagoku.com/" :
         host.includes("like-manga") || host.includes("manga-spark") ? "https://mangalekpro.com/" :
         host.includes("xoxocomic") ? "https://xoxocomic.com/" :
+        host.includes("weebcentral") ? "https://weebcentral.com/" :
+        host.includes("lastation") || host.includes("compsci88") ? "https://weebcentral.com/" :
         host.includes("comick") ? "https://comick.io/" : "";
       try {
         const upstream = await fetch(target.href, {
-          headers: { "User-Agent": UA, ...(referer ? { Referer: referer } : {}) },
+          headers: { "User-Agent": host.includes("mangadex") ? "ABYSS/2.1 (reader; contact: example@example.com)" : UA, ...(referer ? { Referer: referer } : {}) },
           signal: AbortSignal.timeout(30000),
         });
         if (!upstream.ok) return json(res, 502, { error: "image unavailable" });
@@ -3622,7 +3627,9 @@ const server = http.createServer(async (req, res) => {
       const base = ["--kind", kind, "--source", source, "--lang", lang, "--page", String(page)];
       let command = "";
       let extra = [];
-      if (p === "/api/read/search") {
+      if (p === "/api/read/catalog") {
+        command = "catalog"; extra = ["--list", String(input.list || "popular").slice(0, 20)];
+      } else if (p === "/api/read/search") {
         if (!q) return json(res, 400, { error: "search q is required" });
         command = "search"; extra = ["--q", q];
       } else if (p === "/api/read/info") {

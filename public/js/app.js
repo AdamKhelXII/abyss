@@ -3588,6 +3588,14 @@ async function viewAbout() {
 
 const READ_KEY = "abyss:reading";
 const READ_TABS = [["all", "Everything"], ["novel", "Novels"], ["manga", "Manga"], ["comic", "Comics"], ["classic", "Classics"]];
+const READ_SOURCES = [
+  { id: "weebcentral", kind: "manga", name: "WeebCentral", lang: "en", label: "Manga, manhwa & manhua", blurb: "A massive English catalog with long chapter lists and long-strip pages.", lists: [["popular", "Popular"], ["latest", "Latest"]] },
+  { id: "mangakakalot", kind: "manga", name: "MangaKakalot", lang: "en", label: "120k+ titles", blurb: "Huge English catalog; browse the full A–Z index or search any title.", lists: [["all", "All titles"]] },
+  { id: "mangadex", kind: "manga", name: "MangaDex", lang: "en", label: "Multilingual", blurb: "Manga, manhwa, manhua and comics from the largest open catalog.", lists: [["popular", "Popular"], ["latest", "Latest"], ["manga", "Manga"], ["manhwa", "Manhwa"], ["manhua", "Manhua"], ["comics", "Comics"]] },
+  { id: "mangaswat", kind: "manga", name: "MangaSwat", lang: "ar", label: "Arabic manhwa", blurb: "Arabic manhwa and manga with full page images.", lists: [["popular", "Popular"], ["latest", "Latest"]] },
+  { id: "xoxocomics", kind: "comic", name: "XOXO Comics", lang: "en", label: "DC · Marvel · indie", blurb: "Western comics, issues and full page readers.", lists: [["popular", "Popular"], ["latest", "Latest"], ["all", "All comics"]] },
+];
+const readSourceMeta = (id) => READ_SOURCES.find((source) => source.id === id) || null;
 
 function readImage(url) {
   return url ? `/api/read/image?url=${encodeURIComponent(url)}` : "";
@@ -3667,6 +3675,7 @@ async function readSearch(q, tab = "all") {
     jobs.push(readSearchJob("manga", "mangaswat", q, "ar"));
     jobs.push(readSearchJob("manga", "mangakakalot", q, "en"));
     jobs.push(readSearchJob("manga", "mangadex", q, "en"));
+    jobs.push(readSearchJob("manga", "weebcentral", q, "en"));
   }
   if (tab === "comic") jobs.push(readSearchJob("comic", "xoxocomics", q, "en"));
   if (tab === "comic") jobs.push(readSearchJob("comic", "mangadex", q, "en"));
@@ -3732,6 +3741,18 @@ async function viewRead(params = new URLSearchParams()) {
     return;
   }
 
+  const sourceCards = `<section class="sect read-sources">
+    <div class="sect__head"><h2 class="sect__title">Browse the library <span class="sect__note">Sources</span></h2></div>
+    <div class="read-source-grid">${READ_SOURCES.map((source) => `
+      <a class="read-source" href="#/read/browse?source=${source.id}&list=${source.lists[0][0]}">
+        <span class="read-source__top"><span class="read-source__lang">${source.lang.toUpperCase()}</span><span class="read-source__name">${esc(source.name)}</span></span>
+        <strong>${esc(source.label)}</strong>
+        <small>${esc(source.blurb)}</small>
+        <span class="read-source__go">Browse ${source.lists[0][1].toLowerCase()} →</span>
+      </a>`).join("")}</div>
+  </section>`;
+  body.innerHTML = sourceCards + `<div id="readShelves"><div class="read-loading"><span class="spinner"></span><p>Opening the shelves…</p></div></div>`;
+
   const [kakaManga, arabicManga, webNovels, freeClassics, arabicClassics, comics] = await Promise.all([
     readSearchJob("manga", "mangakakalot", "one piece", "en"),
     readSearchJob("manga", "mangaswat", "solo", "ar"),
@@ -3750,11 +3771,46 @@ async function viewRead(params = new URLSearchParams()) {
     { title: "من التراث العربي", note: "المكتبة الشاملة", items: arabicClassics },
   ];
   const visible = shelves.filter((shelf) => shelf.items.length);
-  body.innerHTML = visible.map((shelf) => `
+  const shelvesHost = document.getElementById("readShelves");
+  if (shelvesHost) shelvesHost.innerHTML = visible.map((shelf) => `
     <section class="sect read-shelf">
       <div class="sect__head"><h2 class="sect__title">${esc(shelf.title)} <span class="sect__note">${esc(shelf.note)}</span></h2></div>
       <div class="read-rail">${shelf.items.slice(0, 16).map(readCard).join("")}</div>
     </section>`).join("") || `<div class="empty"><h2>The shelves are quiet</h2><p>Search for a title to start reading.</p></div>`;
+}
+
+async function viewReadBrowse(params) {
+  const source = params.get("source") || "weebcentral";
+  const meta = readSourceMeta(source);
+  if (!meta) { location.hash = "#/read"; return; }
+  const list = meta.lists.some(([id]) => id === params.get("list")) ? params.get("list") : meta.lists[0][0];
+  const page = Math.max(1, Number(params.get("page") || 1) || 1);
+  setPageMeta(`${meta.name} catalog`, meta.blurb);
+  app.innerHTML = `<main class="wrap read-hub"><div class="read-loading"><span class="spinner"></span><p>Loading ${esc(meta.name)}…</p></div></main>`;
+  let data;
+  try {
+    data = await readerCall("catalog", { kind: meta.kind, source, list, page, lang: meta.lang });
+  } catch (error) {
+    app.innerHTML = `<main class="wrap"><div class="empty"><h2>Couldn't load this catalog</h2><p>${esc(error.message)}</p><a class="btn btn--ghost" href="#/read">Back to Read</a></div></main>`;
+    return;
+  }
+  const items = (data.items || []).map((item) => ({ ...item, kind: meta.kind, source, lang: item.lang || meta.lang }));
+  const base = `#/read/browse?source=${source}&list=${list}`;
+  app.innerHTML = `<main class="wrap read-hub">
+    <header class="pagehead read-head">
+      <a class="reader-back" href="#/read">← All sources</a>
+      <span class="eyebrow">${esc(meta.lang.toUpperCase())} · ${esc(meta.kind.toUpperCase())}</span>
+      <h1>${esc(meta.name)}</h1>
+      <p>${esc(meta.blurb)}</p>
+      <nav class="read-tabs" aria-label="${esc(meta.name)} lists">${meta.lists.map(([id, label]) => `<a href="#/read/browse?source=${source}&list=${id}" class="${list === id ? "is-on" : ""}">${label}</a>`).join("")}</nav>
+    </header>
+    ${items.length ? `<p class="read-count">Page ${page} · ${items.length} titles</p><div class="read-grid">${items.map(readCard).join("")}</div>` : `<div class="empty"><h2>No titles on this page</h2><p>Try another list or go back a page.</p></div>`}
+    <nav class="read-pager" aria-label="Catalog pages">
+      ${page > 1 ? `<a class="btn btn--ghost btn--sm" href="${base}&page=${page - 1}">← Previous</a>` : "<span></span>"}
+      <span>Page ${page}</span>
+      ${data.hasMore && items.length ? `<a class="btn btn--sm" href="${base}&page=${page + 1}">Next →</a>` : "<span></span>"}
+    </nav>
+  </main>`;
 }
 
 async function viewReadDetail(params) {
@@ -3990,6 +4046,7 @@ async function route() {
     if (head === "read") {
       setActiveNav("read");
       if (arg === "book" || arg === "manga" || arg === "classic") return await viewReadDetail(params);
+      if (arg === "browse") return await viewReadBrowse(params);
       if (arg === "chapter" || arg === "view") return await viewReadContent(params);
       return await viewRead(params);
     }
