@@ -1481,7 +1481,7 @@ function translationError(status) {
       code: "TRANSLATION_RATE_LIMIT", status, retryable: true,
     });
   }
-  if (status >= 500) {
+  if (shouldRetryStatus(status)) {
     return new TranslationProviderError("The translation service is temporarily unavailable.", {
       code: "TRANSLATION_PROVIDER", status, retryable: true,
     });
