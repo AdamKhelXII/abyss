@@ -11,7 +11,7 @@ services:
       - key: TMDB_API_KEY
         sync: false
       - key: TMDB_LANG
-        value: ar-SA
+        value: en-US
       - key: NVIDIA_API_KEY
         sync: false
       - key: NVIDIA_CHAT_MODEL

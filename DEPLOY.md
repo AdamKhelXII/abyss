@@ -166,7 +166,7 @@ Set the keys in the dashboard (the `render.yaml` marks them `sync: false`).
 - Parties, stream cache and subtitle cache are **in memory**: a restart ends
   rooms. Cross-device progress is stored in `data/sync/` — mount that folder as a
   volume on Docker/Paas or it is lost on redeploy.
-- The Python `cenima` bridge is optional and not installed in the Docker image.
+- The Python reader bridge (novels, manga, classics) is installed in the Docker image with `requests` and `beautifulsoup4`. The optional `cenima` and anime bridges still require extra packages.
   The **anime bridge** also needs `.venv` + `pip install ani-cli-arabic`; a plain
   Docker deploy has no anime direct sources (embeds still work).
 - **EgyDead** needs a real Chrome driven by `nodriver` (`pip install nodriver`)
