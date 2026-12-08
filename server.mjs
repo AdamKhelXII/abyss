@@ -3127,6 +3127,13 @@ function json(res, code, obj, cache = "no-store") {
   return send(res, res.reqRef || null, code, JSON.stringify(obj), "application/json; charset=utf-8", cache);
 }
 
+const PUBLIC_HOSTS = new Set(
+  String(process.env.ABYSS_PUBLIC_HOSTS || "")
+    .split(",")
+    .map((value) => value.trim().toLowerCase())
+    .filter(Boolean),
+);
+
 function hostAllowed(hostHeader) {
   if (!hostHeader) return false;
   let host = String(hostHeader).toLowerCase().trim();
@@ -3139,6 +3146,9 @@ function hostAllowed(hostHeader) {
   if (host === "localhost" || host === "::1" || host === "0.0.0.0") return true;
   const own = os.hostname().toLowerCase();
   if (host === own || host === `${own}.local` || host.endsWith(".ts.net")) return true;
+  // PaaS default hostnames and any explicitly configured public domain.
+  if (host.endsWith(".code.run") || host.endsWith(".northflank.app")) return true;
+  if ([...PUBLIC_HOSTS].some((allowed) => host === allowed || host.endsWith(`.${allowed}`))) return true;
   const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
   if (m) {
     const a = Number(m[1]);
