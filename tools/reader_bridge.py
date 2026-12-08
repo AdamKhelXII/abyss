@@ -24,7 +24,7 @@ from pathlib import Path
 from urllib.parse import quote, urljoin, urlparse
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -162,6 +162,57 @@ def novelphoenix_chapters(slug: str, page: int = 1):
     return all_chapters, total_pages, count or len(all_chapters)
 
 
+NOVEL_JUNK_CLASSES = {
+    "chapternav", "box-notification", "report-container", "nf-ads",
+    "box-notice", "sharethis-inline-share-buttons",
+}
+NOVEL_JUNK_TEXT = re.compile(
+    r"^(?:if you find any errors|tip:\s*you can use|share to your friends|report$|chapter\s+\d+$|previous chapter|next chapter)",
+    re.I,
+)
+NOVEL_SCENE = re.compile(r"^\s*(?:\*{3,}|-{3,}|—{3,}|◆{3,}|#{3,})\s*$")
+NOVEL_SYSTEM = re.compile(r"^\s*(?:\[[^\]]+\]|【[^】]+】)\s*$")
+NOVEL_LIST = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+\S")
+NOVEL_HEADING = re.compile(r"^\s*#{1,4}\s+\S")
+
+
+def novel_inline_markup(node) -> str:
+    parts = []
+    for child in node.children:
+        if isinstance(child, NavigableString):
+            parts.append(str(child))
+        elif child.name in ("strong", "b"):
+            parts.append(f"**{novel_inline_markup(child)}**")
+        elif child.name in ("em", "i"):
+            parts.append(f"*{novel_inline_markup(child)}*")
+        elif child.name == "br":
+            parts.append("\n")
+        else:
+            parts.append(novel_inline_markup(child))
+    value = "".join(parts).replace("\u00a0", " ")
+    value = re.sub(r"[ \t]+", " ", value)
+    value = re.sub(r" *\n *", "\n", value)
+    return value.strip()
+
+
+def novel_plain_text(value: str) -> str:
+    value = re.sub(r"\*\*([^*]+)\*\*", r"\1", value or "")
+    value = re.sub(r"\*([^*\n]+)\*", r"\1", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def novel_block_type(text: str) -> str:
+    if NOVEL_SCENE.match(text):
+        return "scene"
+    if NOVEL_SYSTEM.match(text):
+        return "system"
+    if NOVEL_HEADING.match(text):
+        return "heading"
+    if NOVEL_LIST.match(text):
+        return "list"
+    return "paragraph"
+
+
 def novelphoenix_content(slug_or_url: str, chapter):
     url = slug_or_url if str(slug_or_url).startswith("http") else f"{NOVELPHOENIX}/novel/{slug_or_url}/chapter-{chapter}"
     html = fetch(url)
@@ -169,11 +220,26 @@ def novelphoenix_content(slug_or_url: str, chapter):
     body = soup.select_one("#chapter-container") or soup.select_one(".chapter-content")
     if not body:
         raise RuntimeError("Chapter text is unavailable")
-    paragraphs = [text_of(p) for p in body.select("p") if text_of(p)]
+    blocks = []
+    for node in body.select("p"):
+        if any(set(parent.get("class") or []) & NOVEL_JUNK_CLASSES for parent in node.parents):
+            continue
+        value = novel_inline_markup(node)
+        if not value or NOVEL_JUNK_TEXT.match(value):
+            continue
+        kind = novel_block_type(value)
+        blocks.append({"type": kind, "text": "" if kind == "scene" else value})
+    if not blocks:
+        raise RuntimeError("Chapter text is unavailable")
+    paragraphs = [novel_plain_text(block["text"]) for block in blocks if block["type"] != "scene"]
+    paragraphs = [p for p in paragraphs if p]
+    title = text_of(soup.select_one("h1")) or f"Chapter {chapter}"
+    # NovelPhoenix appends a word-count placeholder to chapter headings.
+    title = re.sub(r"\s*\[\s*\.{3}\s*words?\s*\]\s*$", "", title, flags=re.I).strip()
     return {
         "kind": "novel", "source": "novelphoenix", "id": slug_or_url,
-        "title": text_of(soup.select_one("h1")) or f"Chapter {chapter}",
-        "chapter": chapter, "paragraphs": paragraphs, "images": [],
+        "title": title, "chapter": chapter, "blocks": blocks,
+        "paragraphs": paragraphs, "images": [],
     }
 
 

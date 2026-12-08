@@ -2260,8 +2260,55 @@ select, input[type="text"], input[type="search"], input[type="number"] { color-s
 .reader-body { max-width: 760px; padding-block: clamp(38px, 6vw, 72px) 40px; }
 .reader-body h1 { font-family: var(--serif); font-weight: 500; font-size: clamp(2rem, 4.4vw, 3.2rem); line-height: 1.14; letter-spacing: -.02em; margin: 0 0 28px; text-wrap: balance; }
 .reader-prose { font-family: "Literata", Georgia, serif; font-size: clamp(1.04rem, 1.25vw, 1.14rem); line-height: 1.95; color: rgba(243,247,245,.83); }
-.reader-prose p { margin: 0 0 1.25em; }
-.reader-prose p:first-of-type::first-letter { float: left; font-family: var(--serif); font-size: 3.4em; line-height: .82; padding-inline-end: 10px; padding-block-start: 6px; color: var(--amber); }
+.reader-prose p { margin-block-end: 1.25em; margin-inline: 0; }
+.reader-prose:not(.reader-prose--ar) p:first-of-type::first-letter { float: left; font-family: var(--serif); font-size: 3.4em; line-height: .82; padding-inline-end: 10px; padding-block-start: 6px; color: var(--amber); }
+.reader-prose--ar {
+  font-family: "Noto Naskh Arabic", "Amiri", "Segoe UI", Tahoma, serif;
+  font-size: clamp(1.08rem, 1.35vw, 1.22rem);
+  line-height: 2.05;
+  text-align: start;
+}
+.reader-prose--ar p { margin-block-end: 1.35em; }
+.reader-body h1.is-ar { font-family: "Noto Naskh Arabic", "Amiri", var(--serif); }
+.reader-title-en { display: block; margin-block-start: 10px; color: var(--muted); font-family: var(--text); font-size: .78rem; font-weight: 400; line-height: 1.45; letter-spacing: .01em; }
+.reader-prose--ar blockquote { margin-inline: 0; padding-inline: 16px 0; border-inline-start: 2px solid var(--line-strong); }
+.reader-prose--ar .reader-system { border-inline-start-width: 3px; border-inline-end-width: 1px; padding-inline: 16px 12px; }
+.reader-heading { font-family: var(--serif); font-size: clamp(1.35rem, 2.4vw, 1.8rem); line-height: 1.3; margin-block: 1.8em .8em; color: var(--ink); }
+.reader-prose--ar .reader-heading { font-family: inherit; }
+.reader-system {
+  margin-block: 1.25em;
+  padding-block: 12px;
+  padding-inline: 14px 12px;
+  border: 1px solid rgba(114,230,199,.25);
+  border-inline-start: 3px solid var(--amber);
+  border-radius: 10px;
+  background: rgba(114,230,199,.055);
+  color: rgba(243,247,245,.9);
+  font-family: var(--text);
+  font-size: .94em;
+  line-height: 1.75;
+  white-space: pre-wrap;
+}
+.reader-scene { width: min(180px, 42%); height: 1px; margin: 2.1em auto; border: 0; background: linear-gradient(90deg, transparent, rgba(232,245,242,.4), transparent); }
+.reader-list-item { padding-inline-start: 1.4em; text-indent: -1.4em; }
+.reader-list-mark { color: var(--amber); font-family: var(--display); font-size: .9em; }
+.reader-prose blockquote { margin-block: 1.25em; padding-inline-start: 16px; border-inline-start: 2px solid var(--line-strong); color: rgba(232,245,242,.7); }
+
+.reader-tools {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px;
+  margin-block: 0 28px; padding-block: 14px;
+  border-block: 1px solid var(--line);
+}
+.reader-tools__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+.reader-tools__status { flex: 1 1 100%; min-height: 1.2em; margin: 0; color: var(--muted); font-size: .8rem; line-height: 1.5; }
+.reader-tools__status.is-error { color: #ffaaa4; }
+.reader-lang { display: inline-flex; align-items: stretch; border: 1px solid var(--line-strong); border-radius: 999px; overflow: hidden; }
+.reader-lang button { appearance: none; border: 0; background: transparent; color: var(--muted); font: inherit; font-size: .78rem; padding: 7px 14px; cursor: pointer; }
+.reader-lang button + button { border-inline-start: 1px solid var(--line); }
+.reader-lang button.is-on { background: var(--amber); color: var(--amber-ink); font-weight: 600; }
+.reader-tools .text-link { border: 0; background: none; padding: 0; cursor: pointer; font: inherit; font-size: .78rem; color: var(--muted); }
+.reader-tools .text-link:hover { color: var(--amber); }
+.reader-tools [disabled] { opacity: .55; cursor: wait; }
 .manga-pages { max-width: 860px; margin-inline: auto; padding-block: 24px 20px; display: grid; gap: 4px; }
 .manga-pages img { width: 100%; height: auto; background: #0b0e0f; border-radius: 2px; }
 .reader-bottom { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 26px 60px; border-block-start: 1px solid var(--line); }

@@ -196,7 +196,7 @@ Deploy ABYSS as the replacement service:
 1. Open <https://app.northflank.com>, project **looe-tbxg**.
 2. Create a **Service → Build from Git** using `https://github.com/AdamKhelXII/abyss`, branch `main`, Dockerfile build.
 3. Port **8080**, health check `/api/health`, one instance.
-4. Add env vars: `TMDB_API_KEY`, optional `NVIDIA_API_KEY`, `TMDB_LANG=en-US`, `PORT=8080`, and `ABYSS_PUBLIC_HOSTS=www.folio.dynv6.net` (comma-separate multiple domains). PaaS `*.code.run` / `*.northflank.app` hosts are allowed automatically.
+4. Add env vars: `TMDB_API_KEY`, `NVIDIA_API_KEY` (also enables chapter translation), optional `NVIDIA_TRANSLATION_MODEL`, `TMDB_LANG=en-US`, `PORT=8080`, and `ABYSS_PUBLIC_HOSTS=www.folio.dynv6.net` (comma-separate multiple domains). PaaS `*.code.run` / `*.northflank.app` hosts are allowed automatically.
 5. Deploy and wait for `https://<service>.northflank.app/api/health` → `{"ok":true}`.
 6. In the old Folio service, remove the custom domain `www.folio.dynv6.net`.
 7. In the new ABYSS service, add the custom domain `www.folio.dynv6.net`.
@@ -215,3 +215,6 @@ The ABYSS Dockerfile installs Python 3, `requests`, `beautifulsoup4`, Playwright
   work, and detail pages link the latest chapters directly to Manga Lek. The
   full in-app Manga Lek reader needs a 1 GB+ compute plan so Chrome can stay
   warm alongside Node; remove `ABYSS_LEK` after upgrading.
+- Add `NVIDIA_API_KEY` to the **abyss** service environment to enable chapter
+  translation. Translation cache lives in `data/translations/`; mount `data/` as
+  a volume (or accept that it resets on redeploy).

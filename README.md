@@ -119,6 +119,34 @@ The helper keeps one warm browser tab on `mangalik.net`, serves it on
 `127.0.0.1:8790`, and caches detail/chapter HTML in `data/lek-cache/`. The first
 request can take ~20 seconds while Cloudflare clears; later requests are fast.
 
+### Chapter translation (English → Arabic)
+
+English NovelPhoenix chapters have a **ترجمة للعربية** button in the reader.
+Translation runs in a background job on the server, so long chapters do not need
+to hold one browser request open. The completed Arabic is stored under
+`data/translations/` and reopening the chapter reuses it without another NVIDIA
+call.
+
+```bash
+# .env (server-side only)
+NVIDIA_API_KEY=nvapi-...
+NVIDIA_TRANSLATION_MODEL=nvidia/nemotron-3-ultra-550b-a55b
+```
+
+- Requests go only to `https://integrate.api.nvidia.com/v1/chat/completions`;
+  the key is never sent to the browser.
+- The centralized prompt lives in `tools/translation.mjs` and is versioned with
+  `TRANSLATION_PROMPT_VERSION`. Bump it when changing translation rules.
+- The cache key includes the novel, chapter, source-content hash, target
+  language, model and prompt version. A changed source or prompt starts a new
+  translation; the old record stays until a replacement succeeds.
+- Long chapters are split at paragraph boundaries, with a short previous
+  segment as context. Truncated responses are retried in smaller pieces.
+- If `NVIDIA_API_KEY` is missing, the endpoint returns a clear configuration
+  error and the English reader remains untouched.
+- Mount `data/` as a volume in production; otherwise translations are lost on
+  redeploy like the rest of the app's local data.
+
 ## Addon integrations
 
 ABYSS also consumes community Stremio/Nuvio addons directly, so their catalogs and

@@ -3891,6 +3891,157 @@ async function viewReadDetail(params) {
   });
 }
 
+function readInlineHtml(value) {
+  let html = esc(value);
+  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  html = html.replace(/(^|[\s(])_([^_\n]+)_(?=$|[\s).,؛،!?])/g, "$1<em>$2</em>");
+  html = html.replace(/(^|[\s(])\*([^*\n]+)\*(?=$|[\s).,؛،!?])/g, "$1<em>$2</em>");
+  return html;
+}
+
+function readBlockHtml(block) {
+  const type = block?.type || "paragraph";
+  const raw = String(block?.text || "");
+  if (type === "scene") return '<hr class="reader-scene" />';
+  if (type === "system") return `<div class="reader-system">${readInlineHtml(raw)}</div>`;
+  if (type === "heading") return `<h2 class="reader-heading">${readInlineHtml(raw.replace(/^#{1,4}\s+/, ""))}</h2>`;
+  if (type === "list") {
+    const match = raw.match(/^\s*(\d+[.)]|[-*•])\s+(.*)$/u);
+    if (match) return `<p class="reader-list-item"><span class="reader-list-mark">${esc(match[1])}</span> ${readInlineHtml(match[2])}</p>`;
+    return `<p class="reader-list-item">${readInlineHtml(raw)}</p>`;
+  }
+  if (type === "quote") return `<blockquote>${readInlineHtml(raw)}</blockquote>`;
+  return `<p>${readInlineHtml(raw)}</p>`;
+}
+
+function readChapterBlocks(content) {
+  if (Array.isArray(content?.blocks) && content.blocks.length) return content.blocks;
+  return (content?.paragraphs || []).map((text) => ({ type: "paragraph", text }));
+}
+
+function readChapterHtml(content) {
+  return readChapterBlocks(content).map(readBlockHtml).join("");
+}
+
+function wireChapterTranslation({ content, id, chapter }) {
+  const tools = document.getElementById("readerTools");
+  const viewHost = document.getElementById("chapterView");
+  const heading = document.querySelector(".reader-body h1");
+  const translateBtn = document.getElementById("translateBtn");
+  const retranslateBtn = document.getElementById("retranslateBtn");
+  const langToggle = document.getElementById("langToggle");
+  const status = document.getElementById("translateStatus");
+  if (!tools || !viewHost || !translateBtn || !retranslateBtn || !langToggle || !status) return;
+
+  let translation = null;
+  let view = "en";
+  let busy = false;
+
+  const setStatus = (text, isError = false) => {
+    status.textContent = text || "";
+    status.classList.toggle("is-error", Boolean(isError));
+  };
+
+  const chapterNumber = (() => {
+    const match = String(content?.title || "").match(/(?:chapter|ch\.?)\s*([\d.]+)/i);
+    return match ? match[1] : "";
+  })();
+
+  const render = () => {
+    const arabic = view === "ar" && translation;
+    viewHost.className = `reader-prose${arabic ? " reader-prose--ar" : ""}`;
+    viewHost.lang = arabic ? "ar" : "en";
+    viewHost.dir = arabic ? "rtl" : "ltr";
+    viewHost.innerHTML = arabic ? readChapterHtml(translation) : readChapterHtml(content);
+    if (heading) {
+      heading.classList.toggle("is-ar", Boolean(arabic && chapterNumber));
+      if (arabic && chapterNumber) {
+        heading.innerHTML = `${esc(`الفصل ${chapterNumber}`)}<span class="reader-title-en" lang="en" dir="ltr">${esc(content.title || "")}</span>`;
+      } else {
+        heading.textContent = content.title || "";
+      }
+    }
+    langToggle.querySelectorAll("button").forEach((button) => {
+      const on = button.dataset.lang === view;
+      button.classList.toggle("is-on", on);
+      button.setAttribute("aria-pressed", String(on));
+    });
+  };
+
+  const setBusy = (value) => {
+    busy = value;
+    translateBtn.disabled = value;
+    retranslateBtn.disabled = value;
+    tools.setAttribute("aria-busy", String(value));
+  };
+
+  const applyTranslation = (record, cached = false) => {
+    translation = record;
+    view = "ar";
+    render();
+    translateBtn.hidden = true;
+    retranslateBtn.hidden = false;
+    langToggle.hidden = false;
+    const doneText = cached ? "تم تحميل الترجمة المحفوظة." : "تمت الترجمة.";
+    setStatus(doneText);
+    setTimeout(() => { if (status.textContent === doneText) setStatus(""); }, 3200);
+  };
+
+  const poll = async (jobId) => {
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < 12 * 60 * 1000) {
+      await new Promise((resolve) => setTimeout(resolve, 1600));
+      const response = await fetch(`/api/read/translate/status?jobId=${encodeURIComponent(jobId)}`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || "تعذر متابعة الترجمة. حاول مرة أخرى.");
+      if (data.status === "complete" && data.translation) {
+        applyTranslation(data.translation, false);
+        return;
+      }
+      if (data.status === "error") throw new Error(data.error?.message || "تعذرت الترجمة. حاول مرة أخرى.");
+      if (data.progress?.total > 1) {
+        setStatus(`جارٍ ترجمة الفصل… الجزء ${data.progress.done || 1} من ${data.progress.total}.`);
+      }
+    }
+    throw new Error("استغرقت الترجمة وقتاً أطول من المتوقع. يمكنك المحاولة مرة أخرى.");
+  };
+
+  const translate = async (force = false) => {
+    if (busy) return;
+    setBusy(true);
+    setStatus(force && translation ? "جارٍ تحديث الترجمة…" : "جارٍ ترجمة الفصل… قد يستغرق دقيقة أو أكثر.");
+    try {
+      const data = await readerCall("translate", { kind: "novel", source: "novelphoenix", id, chapter, force });
+      if (data.status === "complete" && data.translation) {
+        applyTranslation(data.translation, Boolean(data.cached));
+        return;
+      }
+      if (data.jobId) {
+        await poll(data.jobId);
+        return;
+      }
+      throw new Error("لم يبدأ طلب الترجمة. حاول مرة أخرى.");
+    } catch (error) {
+      const message = error?.message || "تعذرت الترجمة. حاول مرة أخرى.";
+      setStatus(translation ? `${message} النسخة السابقة محفوظة.` : message, true);
+      translateBtn.hidden = Boolean(translation);
+      if (!translation) translateBtn.textContent = "إعادة المحاولة";
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  translateBtn.addEventListener("click", () => translate(false));
+  retranslateBtn.addEventListener("click", () => translate(true));
+  langToggle.querySelectorAll("button").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (!translation) return;
+      view = button.dataset.lang === "ar" ? "ar" : "en";
+      render();
+    });
+  });
+}
+
 async function viewReadContent(params) {
   const kind = params.get("kind") || "novel";
   const source = params.get("source") || (kind === "classic" ? "gutenberg" : "novelphoenix");
@@ -3920,7 +4071,20 @@ async function viewReadContent(params) {
     chapter, chapterTitle: content.title || `Chapter ${chapter}`, total: info?.chapterCount || chapters.length,
   });
   const isManga = kind === "manga" || kind === "comic";
+  const isNovel = kind === "novel" && source === "novelphoenix";
   const pages = content.images || [];
+  const translationTools = isNovel ? `
+    <div class="reader-tools" id="readerTools">
+      <div class="reader-tools__actions">
+        <button class="btn btn--ghost btn--sm" id="translateBtn" type="button">ترجمة للعربية</button>
+        <div class="reader-lang" id="langToggle" hidden>
+          <button type="button" data-lang="en" class="is-on" aria-pressed="true">English</button>
+          <button type="button" data-lang="ar" aria-pressed="false">العربية</button>
+        </div>
+        <button class="text-link" id="retranslateBtn" type="button" hidden>إعادة الترجمة</button>
+      </div>
+      <p class="reader-tools__status" id="translateStatus" role="status" aria-live="polite"></p>
+    </div>` : "";
   app.innerHTML = `
     <div class="reader-shell">
       <header class="reader-top wrap">
@@ -3929,13 +4093,14 @@ async function viewReadContent(params) {
         <div class="reader-nav">${prev ? `<a href="${chapterHref(prev)}">Previous</a>` : ""}${next ? `<a href="${chapterHref(next)}">Next</a>` : ""}</div>
       </header>
       ${isManga ? `<div class="manga-pages" data-source="${esc(info?.url || "")}">${pages.map((image, i) => `<img src="${readImage(image)}" alt="Page ${i + 1}" loading="${i < 2 ? "eager" : "lazy"}" decoding="async" />`).join("") || `<div class="empty"><h2>No pages returned</h2><p>This chapter may only be available on the publisher's site.</p>${info?.url ? `<a class="btn btn--ghost" href="${esc(info.url)}" target="_blank" rel="noopener">Open source</a>` : ""}</div>`}</div>` :
-        `<article class="reader-body wrap"><h1>${esc(content.title || `Chapter ${chapter}`)}</h1><div class="reader-prose">${(content.paragraphs || []).map((p) => `<p>${esc(p)}</p>`).join("")}</div></article>`}
+        `<article class="reader-body wrap"><h1>${esc(content.title || `Chapter ${chapter}`)}</h1>${translationTools}<div id="chapterView" class="reader-prose" lang="en" dir="ltr">${readChapterHtml(content)}</div></article>`}
       <footer class="reader-bottom wrap">
         ${prev ? `<a class="btn btn--ghost btn--sm" href="${chapterHref(prev)}">← Previous</a>` : "<span></span>"}
         <a class="text-link" href="${detailHref}">All chapters</a>
         ${next ? `<a class="btn btn--sm" href="${chapterHref(next)}">Next →</a>` : "<span></span>"}
       </footer>
     </div>`;
+  if (isNovel) wireChapterTranslation({ content, id, chapter });
   window.scrollTo({ top: 0, behavior: "auto" });
 }
 

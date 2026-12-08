@@ -1,12 +1,13 @@
 {
   "name": "abyss",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "private": true,
   "type": "module",
-  "description": "Worldwide streaming browser for movies, series, anime, novels, manga and classics, with smart search and watch parties.",
+  "description": "Worldwide streaming browser for movies, series, anime, novels, manga and classics, with smart search, chapter translation and watch parties.",
   "scripts": {
     "start": "node server.mjs",
-    "dev": "node --watch server.mjs"
+    "dev": "node --watch server.mjs",
+    "test": "node --test tools/translation.test.mjs"
   },
   "engines": {
     "node": ">=18"

@@ -23,6 +23,26 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import {
+  DEFAULT_TRANSLATION_MODEL,
+  TRANSLATION_MAX_CHARS,
+  TRANSLATION_PROMPT_VERSION,
+  TRANSLATION_SYSTEM_PROMPT,
+  buildNvidiaBody,
+  buildUserMessage,
+  chunkBlocks,
+  findSavedTranslation,
+  hashText,
+  normalizeBlocks,
+  parseRetryAfter,
+  parseTranslatedBlocks,
+  saveTranslation,
+  serializeBlocks,
+  shouldRetryStatus,
+  sourceHash,
+  translationKey,
+  validateTranslation,
+} from "./tools/translation.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -105,6 +125,12 @@ const NV_KEY = process.env.NVIDIA_API_KEY || "";
 const NV_BASE = (process.env.NVIDIA_BASE_URL || "https://integrate.api.nvidia.com/v1").replace(/\/+$/, "");
 const NV_CHAT = process.env.NVIDIA_CHAT_MODEL || "nvidia/nemotron-3-ultra-550b-a55b";
 const NV_EMBED = process.env.NVIDIA_EMBED_MODEL || "nvidia/nv-embedqa-e5-v5";
+const NV_TRANSLATION_MODEL = process.env.NVIDIA_TRANSLATION_MODEL || DEFAULT_TRANSLATION_MODEL;
+const TRANSLATION_DIR = path.join(__dirname, "data", "translations");
+const TRANSLATION_CHUNK_CHARS = Number(process.env.ABYSS_TRANSLATION_CHUNK_CHARS || TRANSLATION_MAX_CHARS);
+const TRANSLATION_TARGET = "ar";
+const translationJobs = new Map();
+const translationRunning = new Map();
 
 globalThis.SCRAPER_SETTINGS = globalThis.SCRAPER_SETTINGS || {};
 
@@ -1427,6 +1453,285 @@ function cosine(a, b) {
   return dot / (Math.sqrt(na) * Math.sqrt(nb) || 1);
 }
 
+/* ------------------------------------------------------------------ */
+/* Novel chapter translation (English → Arabic)                        */
+/* ------------------------------------------------------------------ */
+
+class TranslationProviderError extends Error {
+  constructor(message, { code = "TRANSLATION_PROVIDER", status = 0, retryable = false, retryAfterMs = 0 } = {}) {
+    super(message);
+    this.name = "TranslationProviderError";
+    this.code = code;
+    this.status = status;
+    this.retryable = retryable;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function translationError(status) {
+  if (status === 401 || status === 403) {
+    return new TranslationProviderError("The configured NVIDIA key cannot access the translation model.", {
+      code: "TRANSLATION_AUTH", status,
+    });
+  }
+  if (status === 429) {
+    return new TranslationProviderError("The translation service is rate limited. Try again shortly.", {
+      code: "TRANSLATION_RATE_LIMIT", status, retryable: true,
+    });
+  }
+  if (status >= 500) {
+    return new TranslationProviderError("The translation service is temporarily unavailable.", {
+      code: "TRANSLATION_PROVIDER", status, retryable: true,
+    });
+  }
+  return new TranslationProviderError("The translation request was rejected.", {
+    code: "TRANSLATION_REQUEST", status,
+  });
+}
+
+async function nvTranslationRequest(messages, { fallbackNoReasoning = false } = {}) {
+  const body = buildNvidiaBody({
+    model: NV_TRANSLATION_MODEL,
+    messages,
+    stream: false,
+    fallbackNoReasoning,
+  });
+  let response;
+  try {
+    response = await fetch(`${NV_BASE}/chat/completions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${NV_KEY}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(180000),
+    });
+  } catch (error) {
+    throw new TranslationProviderError(
+      error?.name === "TimeoutError" ? "The translation request timed out." : "Could not reach the translation service.",
+      { code: "TRANSLATION_TIMEOUT", retryable: true },
+    );
+  }
+  const raw = await response.text();
+  if (!response.ok) {
+    // Some NVIDIA deployments expose enable_thinking only through
+    // chat_template_kwargs. Use the documented equivalent once.
+    if (response.status === 400 && !fallbackNoReasoning && /reasoning_effort|chat_template_kwargs|enable_thinking/i.test(raw)) {
+      return nvTranslationRequest(messages, { fallbackNoReasoning: true });
+    }
+    const failure = translationError(response.status);
+    failure.retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
+    throw failure;
+  }
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw new TranslationProviderError("The translation service returned invalid JSON.", {
+      code: "TRANSLATION_PROVIDER", status: response.status, retryable: true,
+    });
+  }
+  const choice = data?.choices?.[0];
+  return {
+    content: String(choice?.message?.content || "").trim(),
+    finishReason: String(choice?.finish_reason || ""),
+    requestId: String(data?.id || response.headers.get("x-request-id") || ""),
+  };
+}
+
+async function requestTranslationSegment(messages, meta) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    const started = Date.now();
+    try {
+      const value = await nvTranslationRequest(messages);
+      console.log(`[translate] ${meta.novelId}/${meta.chapter} segment ${meta.segment}/${meta.totalSegments} ok attempt=${attempt} ms=${Date.now() - started}`);
+      return value;
+    } catch (error) {
+      lastError = error;
+      const retryable = error instanceof TranslationProviderError && error.retryable;
+      console.warn(`[translate] ${meta.novelId}/${meta.chapter} segment ${meta.segment}/${meta.totalSegments} failed attempt=${attempt} code=${error?.code || "unknown"} status=${error?.status || 0}`);
+      if (!retryable || attempt === 3) break;
+      const wait = error.retryAfterMs || Math.min(12000, 800 * (2 ** (attempt - 1)));
+      await sleep(wait);
+    }
+  }
+  throw lastError || new TranslationProviderError("Translation failed.", { code: "TRANSLATION_PROVIDER" });
+}
+
+async function translateBlockChunk(chunk, meta, previousEnglish, previousArabic, depth = 0) {
+  const sourceText = serializeBlocks(chunk);
+  if (!sourceText.trim()) return [];
+  const messages = [
+    { role: "system", content: TRANSLATION_SYSTEM_PROMPT },
+    {
+      role: "user",
+      content: buildUserMessage({
+        novelTitle: meta.novelTitle,
+        chapterTitle: meta.chapterTitle,
+        sourceText,
+        previousEnglish,
+        previousArabic,
+        segment: meta.segment,
+        totalSegments: meta.totalSegments,
+      }),
+    },
+  ];
+  const result = await requestTranslationSegment(messages, meta);
+  const valid = validateTranslation({
+    text: result.content,
+    finishReason: result.finishReason,
+    sourceChars: sourceText.length,
+    sourceText,
+  });
+  if (!valid.ok) {
+    if (valid.code === "TRANSLATION_TRUNCATED" && depth < 2) {
+      const pieces = chunk.length > 1
+        ? [chunk.slice(0, Math.ceil(chunk.length / 2)), chunk.slice(Math.ceil(chunk.length / 2))]
+        : chunkBlocks(chunk, Math.max(2000, Math.floor(TRANSLATION_CHUNK_CHARS / 2)));
+      if (pieces.length > 1) {
+        const output = [];
+        let englishContext = previousEnglish;
+        let arabicContext = previousArabic;
+        for (const piece of pieces) {
+          const part = await translateBlockChunk(piece, meta, englishContext, arabicContext, depth + 1);
+          output.push(...part);
+          englishContext = serializeBlocks(piece).slice(-900);
+          arabicContext = serializeBlocks(part).slice(-900);
+        }
+        return output;
+      }
+    }
+    throw new TranslationProviderError(valid.message, { code: valid.code });
+  }
+  const blocks = parseTranslatedBlocks(result.content, chunk);
+  if (!blocks.length) {
+    throw new TranslationProviderError("The translation service returned no readable text.", {
+      code: "TRANSLATION_EMPTY",
+    });
+  }
+  return blocks;
+}
+
+function publicTranslation(record) {
+  return {
+    id: record.id,
+    status: record.status,
+    kind: record.kind,
+    source: record.source,
+    novelId: record.novelId,
+    chapter: record.chapter,
+    targetLang: record.targetLang,
+    novelTitle: record.novelTitle || "",
+    chapterTitle: record.chapterTitle || "",
+    blocks: record.blocks,
+    paragraphs: record.paragraphs,
+    text: record.text,
+    createdAt: record.createdAt,
+  };
+}
+
+async function runTranslationJob(job) {
+  const started = Date.now();
+  try {
+    let blocks = [];
+    let previousEnglish = "";
+    let previousArabic = "";
+    for (let index = 0; index < job.chunks.length; index += 1) {
+      const chunk = job.chunks[index];
+      const meta = {
+        novelId: job.novelId,
+        chapter: job.chapter,
+        novelTitle: job.novelTitle,
+        chapterTitle: job.chapterTitle,
+        segment: index + 1,
+        totalSegments: job.chunks.length,
+      };
+      const part = await translateBlockChunk(chunk, meta, previousEnglish, previousArabic);
+      blocks.push(...part);
+      previousEnglish = serializeBlocks(chunk).slice(-900);
+      previousArabic = serializeBlocks(part).slice(-900);
+      job.progress = { done: index + 1, total: job.chunks.length };
+      job.updatedAt = Date.now();
+    }
+    const text = serializeBlocks(blocks);
+    const record = await saveTranslation(TRANSLATION_DIR, job.chapterKey, {
+      status: "complete",
+      kind: job.kind,
+      source: job.source,
+      novelId: job.novelId,
+      chapter: job.chapter,
+      novelTitle: job.novelTitle,
+      chapterTitle: job.chapterTitle,
+      targetLang: TRANSLATION_TARGET,
+      sourceHash: job.sourceHash,
+      model: NV_TRANSLATION_MODEL,
+      promptVersion: TRANSLATION_PROMPT_VERSION,
+      blocks,
+      paragraphs: blocks.filter((block) => block.type !== "scene").map((block) => block.text),
+      text,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    job.translation = publicTranslation(record);
+    job.status = "complete";
+    job.finishedAt = Date.now();
+    console.log(`[translate] ${job.novelId}/${job.chapter} complete segments=${job.chunks.length} ms=${Date.now() - started}`);
+  } catch (error) {
+    job.status = "error";
+    job.error = {
+      code: error?.code || "TRANSLATION_FAILED",
+      message: error?.message || "The translation failed. Try again.",
+    };
+    job.finishedAt = Date.now();
+    console.warn(`[translate] ${job.novelId}/${job.chapter} error code=${job.error.code} ms=${Date.now() - started}`);
+  } finally {
+    job.updatedAt = Date.now();
+    translationRunning.delete(job.jobKey);
+    setTimeout(() => translationJobs.delete(job.id), 30 * 60 * 1000).unref?.();
+  }
+}
+
+function startTranslationJob({ kind, source, id, chapter, novelTitle, chapterTitle, blocks, sourceHashValue }) {
+  const chapterKey = translationKey(kind, source, id, chapter);
+  const jobKey = hashText(`${chapterKey}\u0001${sourceHashValue}\u0001${NV_TRANSLATION_MODEL}\u0001${TRANSLATION_PROMPT_VERSION}\u0001${TRANSLATION_TARGET}`);
+  const already = translationRunning.get(jobKey);
+  if (already) {
+    const existing = translationJobs.get(already);
+    if (existing) return existing;
+    translationRunning.delete(jobKey);
+  }
+  const chunks = chunkBlocks(blocks, TRANSLATION_CHUNK_CHARS);
+  const idValue = crypto.randomUUID();
+  const job = {
+    id: idValue,
+    jobKey,
+    chapterKey,
+    status: "running",
+    kind,
+    source,
+    novelId: id,
+    chapter,
+    novelTitle,
+    chapterTitle,
+    sourceHash: sourceHashValue,
+    chunks,
+    progress: { done: 0, total: chunks.length },
+    translation: null,
+    error: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  translationJobs.set(idValue, job);
+  translationRunning.set(jobKey, idValue);
+  runTranslationJob(job).catch(() => {});
+  return job;
+}
+
 async function nvidiaParse(q) {
   const sys = [
     "You convert a film/TV search query into JSON filters.",
@@ -1890,6 +2195,10 @@ const READER_SOURCES = {
   comic: new Set(["mangadex", "xoxocomics"]),
   classic: new Set(["gutenberg", "shamela"]),
 };
+
+// Only English prose sources are sent to the translator. Manga/comic pages,
+// Arabic sources and reader-only HTML never go through this endpoint.
+const TRANSLATABLE_SOURCES = new Set(["novelphoenix"]);
 
 async function titleFromTMDB(id, type, lang = TMDB_LANG) {
   try {
@@ -3621,6 +3930,83 @@ const server = http.createServer(async (req, res) => {
         console.error("reader image failed:", target.href, error?.name, error?.message);
         return json(res, 504, { error: "image timeout" });
       }
+    }
+
+    if (p === "/api/read/translate") {
+      if (req.method !== "POST") return json(res, 405, { error: "use POST" });
+      if (!NV_KEY) {
+        return json(res, 503, {
+          error: "translation_not_configured",
+          message: "Translation is not configured on this server. Set NVIDIA_API_KEY and restart ABYSS.",
+        });
+      }
+      const input = await readBody(req, 4096);
+      const kind = String(input.kind || "").toLowerCase();
+      const source = String(input.source || "").toLowerCase();
+      const id = String(input.id || "").slice(0, 500);
+      const chapter = String(input.chapter || "").slice(0, 200);
+      const force = Boolean(input.force);
+      if (kind !== "novel" || !TRANSLATABLE_SOURCES.has(source) || !id || !chapter) {
+        return json(res, 400, { error: "unsupported_translation_source" });
+      }
+      const baseArgs = ["--kind", kind, "--source", source, "--lang", "en", "--page", "1"];
+      const contentArgs = ["content", ...baseArgs, "--id", id, "--chapter", chapter];
+      const content = await cachedReader(contentArgs.join("\u0001"), contentArgs, 120000);
+      if (!content || content.error) {
+        return json(res, 502, {
+          error: "chapter_unavailable",
+          message: content?.error || "The chapter could not be loaded from the source.",
+        });
+      }
+      const blocks = normalizeBlocks(content);
+      if (!blocks.length) return json(res, 422, { error: "empty_chapter" });
+      const hashValue = sourceHash(blocks);
+      const chapterKey = translationKey(kind, source, id, chapter);
+      const criteria = {
+        sourceHash: hashValue,
+        targetLang: TRANSLATION_TARGET,
+        model: NV_TRANSLATION_MODEL,
+        promptVersion: TRANSLATION_PROMPT_VERSION,
+      };
+      const saved = await findSavedTranslation(TRANSLATION_DIR, chapterKey, criteria);
+      if (saved && !force) {
+        return json(res, 200, { ok: true, status: "complete", cached: true, translation: publicTranslation(saved) });
+      }
+      const infoArgs = ["info", ...baseArgs, "--id", id];
+      const info = await cachedReader(infoArgs.join("\u0001"), infoArgs, 60000).catch(() => null);
+      const job = startTranslationJob({
+        kind, source, id, chapter,
+        novelTitle: info?.title || content.novelTitle || "",
+        chapterTitle: content.title || "",
+        blocks,
+        sourceHashValue: hashValue,
+      });
+      if (!job) return json(res, 503, { error: "translation_unavailable" });
+      return json(res, 202, {
+        ok: true,
+        status: "running",
+        jobId: job.id,
+        progress: job.progress,
+      });
+    }
+
+    if (p === "/api/read/translate/status") {
+      if (req.method !== "GET") return json(res, 405, { error: "use GET" });
+      const jobId = String(url.searchParams.get("jobId") || "");
+      const job = translationJobs.get(jobId);
+      if (!job) {
+        return json(res, 404, {
+          error: "translation_job_missing",
+          message: "This translation job is no longer available. Try again.",
+        });
+      }
+      if (job.status === "complete") {
+        return json(res, 200, { ok: true, status: "complete", translation: job.translation, progress: job.progress });
+      }
+      if (job.status === "error") {
+        return json(res, 200, { ok: false, status: "error", error: job.error, progress: job.progress });
+      }
+      return json(res, 200, { ok: true, status: "running", progress: job.progress });
     }
 
     if (p.startsWith("/api/read/")) {
