@@ -787,12 +787,12 @@ def mangalek_info(id_or_url: str, lang: str = "ar"):
     except Exception as exc:  # noqa: BLE001
         fallback = _lek_fallback_item(slug)
         if fallback:
-            chapters = fallback.get("latest") or []
+            chapters = [{**chapter, "external": chapter.get("url", "")} for chapter in (fallback.get("latest") or [])]
             return {
                 "kind": "manga", "source": "mangalek", "id": slug,
                 "title": fallback.get("title") or slug.replace("-", " ").title(),
                 "author": "", "cover": fallback.get("cover") or "",
-                "description": "Manga Lek's full page needs its Chrome helper, so only the latest chapters are listed right now.",
+                "description": "Manga Lek's in-app reader is warming up on this server. The latest chapters below open directly on Manga Lek.",
                 "genres": [], "status": "", "type": "Manga", "url": url,
                 "chapters": chapters, "chapterCount": len(chapters), "lang": lang,
             }

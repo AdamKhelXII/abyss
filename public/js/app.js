@@ -3836,6 +3836,9 @@ async function viewReadDetail(params) {
   const first = chapters[0];
   const saved = readShelf()[readProgressKey({ kind: info.kind, source, id: info.id })];
   const continueChapter = saved?.chapter && chapters.some((c) => String(c.id) === String(saved.chapter)) ? saved.chapter : first?.id;
+  const startChapter = chapters.find((c) => String(c.id) === String(continueChapter)) || first;
+  const startExternal = Boolean(startChapter?.external);
+  const startHref = startExternal ? startChapter.external : readLink(continueChapter);
   const label = info.kind === "manga" || info.kind === "comic" ? "Manga" : info.kind === "classic" ? "Classic" : "Novel";
   const readerPart = info.kind === "manga" || info.kind === "comic" ? "view" : "chapter";
   const readLink = (chapter) => `#/read/${readerPart}?kind=${encodeURIComponent(info.kind)}&source=${encodeURIComponent(source)}&id=${encodeURIComponent(info.id)}&chapter=${encodeURIComponent(chapter)}`;
@@ -3857,7 +3860,7 @@ async function viewReadDetail(params) {
           ${info.description ? `<p class="read-detail__desc" dir="auto">${esc(info.description)}</p>` : ""}
           ${(info.genres || []).length ? `<div class="read-genres">${info.genres.slice(0, 8).map((g) => `<span>${esc(g)}</span>`).join("")}</div>` : ""}
           <div class="read-detail__actions">
-            ${continueChapter ? `<a class="btn" href="${readLink(continueChapter)}">${saved ? "Continue reading" : "Start reading"}</a>` : ""}
+            ${continueChapter ? `<a class="btn" href="${esc(startHref)}"${startExternal ? ' target="_blank" rel="noopener"' : ""}>${saved ? "Continue reading" : "Start reading"}${startExternal ? " ↗" : ""}</a>` : ""}
             <a class="btn btn--ghost" href="#/read">Back to library</a>
             ${info.url ? `<a class="btn btn--ghost" href="${esc(info.url)}" target="_blank" rel="noopener">Source</a>` : ""}
           </div>
