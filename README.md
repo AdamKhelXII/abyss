@@ -96,15 +96,28 @@ IMDb trailers, not episodes, so it was disabled too.
 ABYSS now has a native reading library at `#/read`, with no iframe and no external Folio app. Everything runs through ABYSS's own server and `tools/reader_bridge.py`.
 
 - **Novels** — search, metadata, chapter lists and chapter text from NovelPhoenix.
-- **Manga / manhwa** — WeebCentral (large English library), MangaKakalot (120k-title index), MangaSwat (Arabic API) and MangaDex (multilingual fallback).
+- **Manga / manhwa** — Manga Lek (the deepest Arabic library), WeebCentral (large English library), MangaKakalot (120k-title index), MangaSwat (Arabic API) and MangaDex (multilingual fallback).
 - **Comics** — XOXO Comics for Western comics (DC/Marvel/indie) plus MangaDex as a fallback.
 - **Classics** — Project Gutenberg for public-domain world literature and Shamela for Arabic heritage books.
-- **Manga Lek** — its WordPress search is reachable, but the image CDN currently answers Cloudflare/403 for server and browser reads, so it is kept as a disabled adapter until the challenge can be solved reliably. Arabic manga uses MangaSwat.
+- **Manga Lek** — the deepest Arabic manga/manhwa catalog. Catalog and search use the site's open Madara endpoint; details, chapter lists and chapter pages use a warm Chrome helper (`tools/lek_solver.py`) that clears Cloudflare's managed challenge. Covers and page images are proxied with the Manga Lek referer.
+- **Manga Lek helper** — the server starts `tools/lek_solver.py` automatically. It needs Playwright and Google Chrome (`pip install playwright`). It opens a real Chrome window (positioned off-screen) once, then reuses the session. Set `ABYSS_LEK=0` to disable it, or run `python tools/lek_solver.py` yourself.
 - **Reader** — text reader with saved progress, or vertical manga reader with proxied page images.
 - **Library** — `Continue reading` on the home page and `#/read`; progress is stored in the browser under `abyss:reading`.
 - **Images** — page and cover images are proxied by `/api/read/image` with the correct referer, so hotlink protection and CORS do not break the reader.
 
 The old `#/novels` route redirects to `#/read`. The Folio Next.js app is no longer required.
+
+### Manga Lek helper (local)
+
+```bash
+.venv/Scripts/pip install playwright
+# Google Chrome must be installed for the best Cloudflare pass rate.
+.venv/Scripts/python tools/lek_solver.py   # optional: the server starts it too
+```
+
+The helper keeps one warm browser tab on `mangalik.net`, serves it on
+`127.0.0.1:8790`, and caches detail/chapter HTML in `data/lek-cache/`. The first
+request can take ~20 seconds while Cloudflare clears; later requests are fast.
 
 ## Addon integrations
 

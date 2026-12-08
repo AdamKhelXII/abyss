@@ -18,7 +18,7 @@ import crypto from "node:crypto";
 import os from "node:os";
 import { lookup } from "node:dns/promises";
 import { readFile, mkdir, writeFile, rename, readdir } from "node:fs/promises";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, openSync } from "node:fs";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -3586,6 +3586,7 @@ const server = http.createServer(async (req, res) => {
       if (!allowed) return json(res, 403, { error: "image host not allowed" });
       const referer = host.includes("appswat") ? "https://appswat.com/" :
         host.includes("2xstorage") ? "https://www.mangagoku.com/" :
+        host.includes("mangalik") || host.includes("tempsolo") ? "https://mangalik.net/" :
         host.includes("like-manga") || host.includes("manga-spark") ? "https://mangalekpro.com/" :
         host.includes("xoxocomic") ? "https://xoxocomic.com/" :
         host.includes("weebcentral") ? "https://weebcentral.com/" :
@@ -4900,6 +4901,35 @@ server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
 
 const HOST = process.env.HOST || "0.0.0.0";
+const LEK_SOLVER = path.join(__dirname, "tools", "lek_solver.py");
+const LEK_HEALTH = `http://127.0.0.1:${process.env.ABYSS_LEK_PORT || 8790}/health`;
+let lekSolverProc = null;
+
+function spawnLekSolver() {
+  try {
+    const log = openSync(path.join(__dirname, "data", "lek-solver.log"), "a");
+    lekSolverProc = spawn(CENIMA_PY, [LEK_SOLVER], {
+      cwd: __dirname,
+      env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+      stdio: ["ignore", log, log],
+      windowsHide: true,
+    });
+    lekSolverProc.on("error", () => {});
+    lekSolverProc.on("exit", (code) => {
+      if (code && !process.env.ABYSS_LEK_QUIET) console.log(`[lek] solver stopped (${code})`);
+      lekSolverProc = null;
+    });
+    lekSolverProc.unref?.();
+  } catch {}
+}
+
+function startLekSolver() {
+  if (process.env.ABYSS_LEK === "0" || !CENIMA_PY || !existsSync(LEK_SOLVER)) return;
+  fetch(LEK_HEALTH, { signal: AbortSignal.timeout(1500) })
+    .then((res) => res.json())
+    .then((state) => { if (!state?.ready) spawnLekSolver(); })
+    .catch(() => spawnLekSolver());
+}
 
 server.listen(PORT, HOST, () => {
   const ifaces = Object.entries(os.networkInterfaces()).flatMap(([name, list]) =>
@@ -4948,6 +4978,9 @@ server.listen(PORT, HOST, () => {
         .catch(() => {});
     }, 1200).unref?.();
   }
+
+  // Warm the Manga Lek Chrome helper off the request path.
+  if (process.env.ABYSS_LEK !== "0") setTimeout(startLekSolver, 1200).unref?.();
 
   // Solve EgyDead's Cloudflare challenge once at startup, off the request path.
   if (!egydeadCookie()) setTimeout(() => { refreshEgydeadCookie().catch(() => {}); }, 800).unref?.();

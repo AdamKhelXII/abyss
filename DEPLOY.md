@@ -169,6 +169,11 @@ Set the keys in the dashboard (the `render.yaml` marks them `sync: false`).
 - The Python reader bridge (novels, manga, classics) is installed in the Docker image with `requests` and `beautifulsoup4`. The optional `cenima` and anime bridges still require extra packages.
   The **anime bridge** also needs `.venv` + `pip install ani-cli-arabic`; a plain
   Docker deploy has no anime direct sources (embeds still work).
+- **Manga Lek** needs Playwright and Google Chrome. The image installs Chrome and
+  `xvfb`; `docker-entrypoint.sh` starts a virtual display so the helper can run a
+  headed browser. Give the service at least **1 GB RAM**. If Chrome cannot clear
+  Cloudflare from the host IP, the source reports a friendly error and the rest
+  of the library keeps working; set `ABYSS_LEK=0` to skip it entirely.
 - **EgyDead** needs a real Chrome driven by `nodriver` (`pip install nodriver`)
   plus its persistent profile. A plain Docker image has no browser, so EgyDead is
   skipped there; on a desktop install it works automatically.
@@ -198,4 +203,4 @@ Deploy ABYSS as the replacement service:
 8. Delete the old Folio service after the domain resolves to ABYSS.
 9. Keep the dynv6 DNS record as-is; it already points at Northflank.
 
-The ABYSS Dockerfile installs Python 3, `requests` and `beautifulsoup4`, so the native reader works in production.
+The ABYSS Dockerfile installs Python 3, `requests`, `beautifulsoup4`, Playwright, Google Chrome and Xvfb, so the native reader and the Manga Lek helper work in production. Allow ~1 GB RAM for the first Manga Lek request while Chrome warms up.

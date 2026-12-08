@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -314,7 +315,7 @@ def kaka_search(q: str, page: int = 1):
     start = (page - 1) * 24
     items = [{
         "id": row["s"], "title": row["t"], "url": f"{KAKA}/manga/{row['s']}",
-        "cover": "", "author": "", "meta": "Manga · English", "type": "Manga", "lang": "en",
+        "cover": f"https://img-r1.2xstorage.com/thumb/{row['s']}.webp", "author": "", "meta": "Manga · English", "type": "Manga", "lang": "en",
     } for _, row in scored[start:start + 24]]
     if not items and page == 1:
         items = [{
@@ -467,55 +468,391 @@ def md_content(mid: str, chapter):
 
 
 # ---------------------------------------------------------------------------
-# Manga Lek (Arabic chapter posts via WordPress REST)
+# Manga Lek (mangalik.net) — Arabic manga and manhwa
+#
+# Catalog and search use Madara's open admin-ajax endpoint.  Details, chapter
+# lists and chapter pages sit behind Cloudflare, so a warm Chrome session
+# (tools/lek_solver.py) fetches those and the results are cached on disk.
 # ---------------------------------------------------------------------------
 
-LEK = "https://mangalekpro.com"
-
-
-def lek_image(html: str) -> str:
-    match = re.search(r'<img[^>]+src="([^"]+\.(?:webp|jpg|jpeg|png))"', html or "", re.I)
-    return match.group(1) if match else ""
+LEK = "https://mangalik.net"
+LEK_AJAX = f"{LEK}/wp-admin/admin-ajax.php"
+LEK_SOLVER = os.environ.get("ABYSS_LEK_SOLVER", "http://127.0.0.1:8790").rstrip("/")
+LEK_CACHE = DATA / "lek-cache"
+LEK_CACHE.mkdir(exist_ok=True)
+LEK_XHR = {
+    "User-Agent": BROWSER_UA,
+    "Accept": "text/html, */*; q=0.01",
+    "Accept-Language": "en-US,en;q=0.9,ar;q=0.8",
+    "X-Requested-With": "XMLHttpRequest",
+    "Referer": f"{LEK}/",
+}
 
 
 def lek_clean(value: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", value or "")).strip()
 
 
-def mangalek_search(q: str, page: int = 1):
-    data = fetch(f"{LEK}/wp-json/wp/v2/posts", headers=JSON_HEADERS,
-                 params={"search": q, "per_page": 8, "page": page, "_embed": 1}, json_mode=True)
+def lek_slug(id_or_url: str) -> str:
+    value = str(id_or_url or "").strip()
+    parsed = urlparse(value if value.startswith("http") else f"{LEK}/{value.lstrip('/')}")
+    match = re.search(r"/manga/([^/?#]+)", parsed.path)
+    if match:
+        return match.group(1)
+    return parsed.path.strip("/").split("/")[-1] or value.strip("/")
+
+
+def lek_url(id_or_url: str) -> str:
+    value = str(id_or_url or "").strip()
+    if value.startswith("http"):
+        return value
+    if value.isdigit():
+        return f"{LEK}/?p={value}"
+    return f"{LEK}/manga/{lek_slug(value)}/"
+
+
+def lek_cache_get(name: str, ttl: int):
+    path = LEK_CACHE / name
+    try:
+        if path.exists() and time.time() - path.stat().st_mtime < ttl:
+            return json.loads(path.read_text("utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def lek_cache_put(name: str, value):
+    try:
+        (LEK_CACHE / name).write_text(json.dumps(value, ensure_ascii=False), "utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _lek_solver_health(wait: float = 1.0):
+    try:
+        response = requests.get(f"{LEK_SOLVER}/health", timeout=wait)
+        if response.ok:
+            return response.json()
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def lek_solver_ready() -> bool:
+    state = _lek_solver_health(1.5)
+    return bool(state and state.get("ready"))
+
+
+def _lek_spawn_solver():
+    import subprocess
+
+    log_path = DATA / "lek-solver.log"
+    log_file = open(log_path, "ab", buffering=0)  # noqa: SIM115
+    kwargs = {"cwd": str(ROOT), "stdin": subprocess.DEVNULL, "stdout": log_file, "stderr": log_file}
+    if os.name == "nt":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        try:
+            subprocess.Popen([sys.executable, str(ROOT / "tools" / "lek_solver.py")],
+                             creationflags=flags | 0x01000000, **kwargs)
+            return
+        except OSError:
+            kwargs["creationflags"] = flags
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen([sys.executable, str(ROOT / "tools" / "lek_solver.py")], **kwargs)
+
+
+def ensure_lek_solver(timeout: int = 100):
+    """Start the warm Chrome helper if it is not already listening."""
+    if os.environ.get("ABYSS_LEK") == "0":
+        raise RuntimeError("Manga Lek is disabled on this server (ABYSS_LEK=0).")
+    if lek_solver_ready():
+        return
+    state = _lek_solver_health(0.8)
+    if state is None:
+        # Nothing is listening; launch one. A second racing launch just exits
+        # when the port is already taken, which is harmless.
+        try:
+            _lek_spawn_solver()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"Manga Lek browser helper could not start: {exc}") from exc
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        state = _lek_solver_health(1.5)
+        if state and state.get("ready"):
+            return
+        if state and state.get("fatal"):
+            raise RuntimeError(f"Manga Lek browser helper failed: {state.get('fatal')}")
+        time.sleep(2)
+    raise RuntimeError(
+        "Manga Lek needs its Chrome helper. Run 'python tools/lek_solver.py' "
+        "and try again; the first start can take 20 seconds."
+    )
+
+
+def lek_solver_call(path: str, payload: dict | None = None, method: str = "GET", timeout: int = 180):
+    ensure_lek_solver()
+    url = f"{LEK_SOLVER}{path}"
+    try:
+        if method == "POST":
+            response = requests.post(url, json=payload or {}, timeout=timeout)
+        else:
+            response = requests.get(url, params=payload or {}, timeout=timeout)
+        data = response.json()
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"Manga Lek browser helper did not answer: {exc}") from exc
+    if not response.ok:
+        raise RuntimeError(data.get("error") or f"Manga Lek helper returned HTTP {response.status_code}")
+    return data
+
+
+def _lek_archive(payload: dict, page: int):
+    form = {
+        "action": "madara_load_more",
+        "page": str(max(0, page - 1)),
+        "template": "madara-core/content/content-archive",
+        "vars[paged]": "1",
+        "vars[template]": "archive",
+        "vars[posts_per_page]": "24",
+        "vars[post_type]": "wp-manga",
+        "vars[post_status]": "publish",
+        "vars[manga_archives_item_layout]": "big_thumbnail",
+    }
+    form.update(payload)
+    response = requests.post(LEK_AJAX, data=form, headers=LEK_XHR, timeout=TIMEOUT)
+    response.raise_for_status()
+    return response.text
+
+
+def _lek_archive_items(html: str):
+    soup = BeautifulSoup(html, "html.parser")
     items = []
-    for post in data if isinstance(data, list) else []:
-        title = lek_clean((post.get("title") or {}).get("rendered", ""))
-        content = (post.get("content") or {}).get("rendered", "")
+    for card in soup.select("div.page-item-detail"):
+        holder = card.select_one("[data-post-id]")
+        link = card.select_one("h3 a") or card.select_one("a[href*='/manga/']")
+        if not link:
+            continue
+        href = abs_url(LEK, link.get("href", ""))
+        slug = lek_slug(href)
+        if not slug:
+            continue
+        title = (text_of(link) or link.get("title") or slug.replace("-", " ")).strip()
+        image = card.select_one("img")
+        cover = ""
+        if image:
+            cover = image.get("data-src") or image.get("src") or ""
+            if cover.startswith("data:"):
+                cover = image.get("data-src") or ""
+        latest = []
+        for anchor in card.select("a[href*='/manga/']"):
+            chapter_href = abs_url(LEK, anchor.get("href", ""))
+            match = re.search(r"/manga/[^/]+/(\d+(?:\.\d+)?)/?$", chapter_href)
+            if not match:
+                continue
+            latest.append({
+                "id": match.group(1), "number": match.group(1),
+                "title": f"Chapter {match.group(1)}", "url": chapter_href,
+            })
         items.append({
-            "id": str(post.get("id")), "title": title, "url": post.get("link", ""),
-            "cover": lek_image(content), "author": "", "meta": "Manga Lek · Arabic chapter",
-            "type": "Manga", "lang": "ar",
+            "id": slug, "title": title, "url": href, "cover": cover, "author": "",
+            "meta": "Manga Lek · العربية", "type": "Manga", "lang": "ar",
+            "latest": latest[:3], "postId": holder.get("data-post-id") if holder else "",
         })
+    return items
+
+
+def lek_catalog(list_name: str, page: int = 1):
+    sorts = {
+        "popular": {"vars[orderby]": "meta_value_num", "vars[meta_key]": "_wp_manga_views", "vars[order]": "DESC"},
+        "latest": {"vars[orderby]": "meta_value_num", "vars[meta_key]": "_latest_update", "vars[order]": "DESC"},
+        "all": {"vars[orderby]": "date", "vars[order]": "DESC"},
+    }
+    html = _lek_archive(sorts.get(list_name, sorts["popular"]), page)
+    items = _lek_archive_items(html)
     return {"items": items, "page": page, "hasMore": len(items) >= 24}
 
 
-def mangalek_info(id_or_url: str):
-    post_id = re.sub(r"\D", "", str(id_or_url))
-    post = fetch(f"{LEK}/wp-json/wp/v2/posts/{post_id}?_embed=1", headers=JSON_HEADERS, json_mode=True)
-    title = lek_clean((post.get("title") or {}).get("rendered", ""))
-    content = (post.get("content") or {}).get("rendered", "")
-    images = re.findall(r'<img[^>]+src="([^"]+\.(?:webp|jpg|jpeg|png))"', content, re.I)
-    chapter = {"id": str(post.get("id")), "number": "", "title": title, "url": post.get("link", "")}
+def mangalek_search(q: str, page: int = 1):
+    html = _lek_archive({"vars[s]": q}, page)
+    items = _lek_archive_items(html)
+    return {"items": items, "page": page, "hasMore": len(items) >= 24}
+
+
+def _lek_chapter_number(value: str) -> float:
+    match = re.search(r"(\d+(?:\.\d+)?)", str(value or ""))
+    return float(match.group(1)) if match else 0.0
+
+
+def _lek_sort_chapters(chapters):
+    unique = {}
+    for chapter in chapters:
+        unique[str(chapter["id"])] = chapter
+    return sorted(unique.values(), key=lambda row: _lek_chapter_number(row.get("number") or row.get("id")))
+
+
+def _lek_parse_detail(html: str, url: str):
+    soup = BeautifulSoup(html, "html.parser")
+    title = text_of(soup.select_one("div.post-title h1")) or text_of(soup.select_one("h1"))
+    image = soup.select_one("div.summary_image img")
+    cover = ""
+    if image:
+        cover = image.get("data-src") or image.get("src") or ""
+        if cover.startswith("data:"):
+            cover = ""
+    description = text_of(soup.select_one(".description-summary"))
+    genres = [text_of(node) for node in soup.select(".genres-content a")]
+    status = ""
+    for row in soup.select(".post-status .post-content_item"):
+        heading = text_of(row.select_one(".summary-heading"))
+        if heading and ("الحالة" in heading or "status" in heading.lower()):
+            status = text_of(row.select_one(".summary-content"))
+            break
     return {
-        "kind": "manga", "source": "mangalek", "id": str(post.get("id")), "title": title, "author": "",
-        "cover": images[0] if images else "", "description": lek_clean(content)[:700], "genres": [],
-        "status": "", "type": "Manga", "url": post.get("link", ""), "chapters": [chapter],
-        "chapterCount": 1, "lang": "ar", "images": images,
+        "title": title, "cover": cover, "description": description,
+        "genres": [g for g in genres if g], "status": status,
     }
 
 
+def _lek_parse_chapters(html: str):
+    soup = BeautifulSoup(html, "html.parser")
+    chapters = []
+    for row in soup.select("li.wp-manga-chapter"):
+        link = row.select_one("a[href*='/manga/']")
+        if not link:
+            continue
+        href = abs_url(LEK, link.get("href", ""))
+        match = re.search(r"/manga/[^/]+/([^/?#]+)/?$", href)
+        if not match:
+            continue
+        segment = match.group(1)
+        label = text_of(link) or segment
+        number_match = re.search(r"(\d+(?:\.\d+)?)", label) or re.search(r"(\d+(?:\.\d+)?)", segment)
+        number = number_match.group(1) if number_match else segment
+        chapters.append({
+            "id": segment, "number": number, "title": f"Chapter {number}",
+            "url": href, "date": text_of(row.select_one("span.chapter-release-date")),
+        })
+    return _lek_sort_chapters(chapters)
+
+
+def _lek_fallback_item(slug: str):
+    title = slug.replace("-", " ").strip()
+    try:
+        for item in mangalek_search(title, 1)["items"]:
+            if lek_slug(item["url"]) == slug:
+                return item
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def mangalek_info(id_or_url: str, lang: str = "ar"):
+    url = lek_url(id_or_url)
+    slug = lek_slug(url) if "/manga/" in url else ""
+    cache_name = f"info-{slug or re.sub(r'[^A-Za-z0-9]+', '-', url).strip('-')}.json"
+    cached = lek_cache_get(cache_name, 3600)
+    if cached:
+        return cached
+
+    try:
+        page = lek_solver_call("/page", {"url": url}, timeout=180)
+        html = page.get("html") or ""
+        if not html:
+            raise RuntimeError("empty page")
+        final_url = page.get("url") or url
+        if "/manga/" in final_url:
+            slug = lek_slug(final_url)
+        if not slug:
+            raise RuntimeError("could not resolve the title")
+        details = _lek_parse_detail(html, final_url)
+        if not details["title"]:
+            raise RuntimeError("the detail page was blocked")
+        chapters_html = lek_solver_call(
+            "/fetch",
+            {"url": f"{LEK}/manga/{slug}/ajax/chapters/", "method": "POST", "form": {}},
+            method="POST", timeout=180,
+        ).get("html") or ""
+        chapters = _lek_parse_chapters(chapters_html)
+        info = {
+            "kind": "manga", "source": "mangalek", "id": slug,
+            "title": details["title"] or slug.replace("-", " ").title(),
+            "author": "", "cover": details["cover"], "description": details["description"],
+            "genres": details["genres"], "status": details["status"], "type": "Manga",
+            "url": url, "chapters": chapters, "chapterCount": len(chapters), "lang": lang,
+        }
+        if not info["chapters"]:
+            raise RuntimeError("no chapters returned")
+        lek_cache_put(cache_name, info)
+        return info
+    except Exception as exc:  # noqa: BLE001
+        fallback = _lek_fallback_item(slug)
+        if fallback:
+            chapters = fallback.get("latest") or []
+            return {
+                "kind": "manga", "source": "mangalek", "id": slug,
+                "title": fallback.get("title") or slug.replace("-", " ").title(),
+                "author": "", "cover": fallback.get("cover") or "",
+                "description": "Manga Lek's full page needs its Chrome helper, so only the latest chapters are listed right now.",
+                "genres": [], "status": "", "type": "Manga", "url": url,
+                "chapters": chapters, "chapterCount": len(chapters), "lang": lang,
+            }
+        raise RuntimeError(f"Manga Lek could not load this title: {exc}") from exc
+
+
+def mangalek_chapters(id_or_url: str):
+    return mangalek_info(id_or_url)["chapters"]
+
+
+def _lek_extract_images(html: str):
+    soup = BeautifulSoup(html, "html.parser")
+    nodes = soup.select(".reading-content img, .page-break img, li.blocks-gallery-item img")
+    images = []
+    for node in nodes:
+        src = node.get("data-src") or node.get("src") or ""
+        if not src or src.startswith("data:"):
+            continue
+        if src.startswith("//"):
+            src = "https:" + src
+        src = abs_url(LEK, src)
+        if "mangalek.png" in src or src.rstrip("/") == LEK:
+            continue
+        images.append(src)
+    # Preserve page order while dropping duplicates.
+    return list(dict.fromkeys(images))
+
+
 def mangalek_content(id_or_url: str, chapter):
-    info = mangalek_info(id_or_url)
-    return {"kind": "manga", "source": "mangalek", "id": info["id"], "chapter": chapter,
-            "title": info["title"], "paragraphs": [], "images": info.get("images", [])}
+    slug = lek_slug(id_or_url)
+    segment = str(chapter or "").strip()
+    match = re.search(r"/manga/[^/]+/([^/?#]+)/?$", segment)
+    if match:
+        segment = match.group(1)
+    if not segment:
+        raise RuntimeError("chapter is required")
+    chapter_url = f"{LEK}/manga/{slug}/{segment}/"
+    cache_name = f"chapter-{slug}-{re.sub(r'[^A-Za-z0-9._-]+', '_', segment)}.json"
+    cached = lek_cache_get(cache_name, 7200)
+    if cached:
+        return cached
+
+    html = ""
+    try:
+        html = lek_solver_call(
+            "/fetch", {"url": chapter_url, "method": "GET"}, method="POST", timeout=180,
+        ).get("html") or ""
+    except Exception:  # noqa: BLE001
+        html = ""
+    if not html or "reading-content" not in html:
+        html = lek_solver_call("/page", {"url": chapter_url}, timeout=180).get("html") or ""
+    images = _lek_extract_images(html)
+    if not images:
+        raise RuntimeError("This chapter did not return page images.")
+    result = {
+        "kind": "manga", "source": "mangalek", "id": slug, "chapter": segment,
+        "title": f"Chapter {segment}", "paragraphs": [], "images": images,
+    }
+    lek_cache_put(cache_name, result)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -717,6 +1054,8 @@ def weeb_content(id_or_url: str, chapter):
 def catalog(source: str, list_name: str, page: int = 1, lang: str = "en"):
     if source == "weebcentral":
         return weeb_catalog(list_name, page)
+    if source == "mangalek":
+        return lek_catalog(list_name, page)
     if source == "mangaswat":
         endpoint = "series/releases/" if list_name == "latest" else "series/"
         params = {"page_size": 24, "page": page}
@@ -788,7 +1127,7 @@ def catalog(source: str, list_name: str, page: int = 1, lang: str = "en"):
         index = build_kaka_index()
         start = (page - 1) * 24
         rows = index[start:start + 24]
-        return {"items": [{"id": r["s"], "title": r["t"], "url": f"{KAKA}/manga/{r['s']}", "cover": "",
+        return {"items": [{"id": r["s"], "title": r["t"], "url": f"{KAKA}/manga/{r['s']}", "cover": f"https://img-r1.2xstorage.com/thumb/{r['s']}.webp",
                            "author": "", "meta": "Manga · English", "type": "Manga", "lang": "en"} for r in rows],
                 "page": page, "hasMore": start + 24 < len(index), "total": len(index)}
     raise ValueError("Unknown catalog source")
