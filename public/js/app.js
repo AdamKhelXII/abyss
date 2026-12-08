@@ -3679,7 +3679,7 @@ function readCard(item) {
 function readShelfSection(title, note, items) {
   return `<section class="sect read-shelf">
     <div class="sect__head"><h2 class="sect__title">${esc(title)} <span class="sect__note">${esc(note)}</span></h2></div>
-    <div class="read-rail">${items.slice(0, 16).map(readCard).join("")}</div>
+    <div class="read-rail${items.length === 1 ? " read-rail--single" : ""}">${items.slice(0, 16).map(readCard).join("")}</div>
   </section>`;
 }
 

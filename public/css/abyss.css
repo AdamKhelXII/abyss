@@ -2249,6 +2249,11 @@ select, input[type="text"], input[type="search"], input[type="number"] { color-s
 .read-card strong { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; margin-block-start: 10px; font-size: .86rem; line-height: 1.4; font-weight: 600; }
 .read-card small { display: block; margin-block-start: 4px; color: rgba(232,245,242,.48); font-size: .68rem; letter-spacing: .06em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .read-card:focus-visible { outline: 2px solid var(--amber); outline-offset: 4px; border-radius: 16px; }
+.read-rail--single { overflow: visible; }
+.read-rail--single .read-card { display: grid; grid-template-columns: 118px minmax(0, 1fr); gap: 18px; align-items: center; flex: 1 1 auto; max-width: 560px; }
+.read-rail--single .read-card__cover { grid-row: 1 / span 2; width: 118px; }
+.read-rail--single .read-card strong { margin-block-start: 0; align-self: end; font-size: 1rem; }
+.read-rail--single .read-card small { align-self: start; font-size: .74rem; }
 .read-shelf { padding-block: 34px; }
 .read-shelf + .read-shelf { border-block-start: 1px solid var(--line); }
 
