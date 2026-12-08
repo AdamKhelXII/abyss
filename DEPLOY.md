@@ -204,3 +204,14 @@ Deploy ABYSS as the replacement service:
 9. Keep the dynv6 DNS record as-is; it already points at Northflank.
 
 The ABYSS Dockerfile installs Python 3, `requests`, `beautifulsoup4`, Playwright, Google Chrome and Xvfb, so the native reader and the Manga Lek helper work in production. Allow ~1 GB RAM for the first Manga Lek request while Chrome warms up.
+
+## Current deployment (December 2026)
+
+- Service **abyss** in the Northflank project, Europe-West, `nf-compute-20`
+  (`0.2 vCPU / 512 MB`).
+- `https://www.folio.dynv6.net` maps to **abyss:8080**, health `/api/health`.
+- The old `folio-web` and `folio-source` services are deleted.
+- The free 512 MB plan runs `ABYSS_LEK=0`: Manga Lek catalog, search and covers
+  work, and detail pages link the latest chapters directly to Manga Lek. The
+  full in-app Manga Lek reader needs a 1 GB+ compute plan so Chrome can stay
+  warm alongside Node; remove `ABYSS_LEK` after upgrading.
