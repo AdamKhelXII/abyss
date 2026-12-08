@@ -92,7 +92,8 @@ try {
 } catch {}
 
 const PORT = Number(process.env.PORT || 4321);
-const NUVIO = "https://raw.githubusercontent.com/SafaaSalam/Arabic-Nuvio/main";
+// Catalog JSON lives on the data branch; main now contains providers only.
+const NUVIO = "https://raw.githubusercontent.com/SafaaSalam/Arabic-Nuvio/data";
 const CATALOG_TTL = 10 * 60 * 1000;
 const META_TTL = 60 * 60 * 1000;
 const PAGE = 50;
@@ -2148,9 +2149,30 @@ async function cenimaAvailable() {
 const READER_BRIDGE = path.join(__dirname, "tools", "reader_bridge.py");
 const readerCache = new Map();
 const READER_TTL = 10 * 60 * 1000;
+const READER_CONCURRENCY = Math.max(1, Number(process.env.ABYSS_READER_CONCURRENCY || 3));
+let readerActive = 0;
+const readerWaiters = [];
+
+async function withReaderSlot(task) {
+  if (readerActive >= READER_CONCURRENCY) {
+    await new Promise((resolve) => readerWaiters.push(resolve));
+  }
+  readerActive += 1;
+  try {
+    return await task();
+  } finally {
+    readerActive -= 1;
+    const next = readerWaiters.shift();
+    if (next) next();
+  }
+}
 
 function runReader(args, timeout = 90000) {
   if (!CENIMA_PY || !existsSync(READER_BRIDGE)) return Promise.resolve(null);
+  return withReaderSlot(() => runReaderProcess(args, timeout));
+}
+
+function runReaderProcess(args, timeout) {
   return new Promise((resolve) => {
     let out = "";
     let done = false;
@@ -3892,7 +3914,7 @@ const server = http.createServer(async (req, res) => {
       const host = target.hostname.toLowerCase();
       const allowed =
         /(^|\.)2xstorage\.com$/.test(host) || /(^|\.)appswat\.com$/.test(host) ||
-        /(^|\.)mangadex\.org$/.test(host) || /(^|\.)mangalik\.net$/.test(host) ||
+        /(^|\.)mangadex\.org$/.test(host) || /(^|\.)mangadex\.network$/.test(host) || /(^|\.)mangalik\.net$/.test(host) ||
         /(^|\.)mangalekpro\.com$/.test(host) || /(^|\.)manga-spark\.com$/.test(host) ||
         /(^|\.)like-manga\.net$/.test(host) ||
         /(^|\.)xoxocomic\.com$/.test(host) ||
@@ -3904,6 +3926,7 @@ const server = http.createServer(async (req, res) => {
         /(^|\.)gutenberg\.org$/.test(host);
       if (!allowed) return json(res, 403, { error: "image host not allowed" });
       const referer = host.includes("appswat") ? "https://appswat.com/" :
+        host.includes("mangadex") ? "https://mangadex.org/" :
         host.includes("2xstorage") ? "https://www.mangagoku.com/" :
         host.includes("mangalik") || host.includes("tempsolo") ? "https://mangalik.net/" :
         host.includes("like-manga") || host.includes("manga-spark") ? "https://mangalekpro.com/" :
@@ -4065,7 +4088,7 @@ const server = http.createServer(async (req, res) => {
         items: items.map((it) => ({ ...publicItem(it), group: row.group, tmdb: it.tmdb || null })),
         skip,
         pageSize: items.length,
-      }, "public, max-age=60, stale-while-revalidate=600");
+      }, "public, max-age=300, stale-while-revalidate=900");
     }
 
     if (p === "/api/library") {
@@ -4104,7 +4127,7 @@ const server = http.createServer(async (req, res) => {
           items: items.map((it) => ({ ...publicItem(it), group: "anime", tmdb: null })),
           page,
           hasMore: page < 20 && items.length > 0,
-        }, "public, max-age=60, stale-while-revalidate=600");
+        }, "public, max-age=300, stale-while-revalidate=900");
       }
 
       const typeParam = url.searchParams.get("type");
@@ -4188,7 +4211,7 @@ const server = http.createServer(async (req, res) => {
         items: allItems,
         page,
         hasMore: page < 80 && (items.length > 0 || nativeMore),
-      }, "public, max-age=60, stale-while-revalidate=600");
+      }, "public, max-age=300, stale-while-revalidate=900");
     }
 
     if (p === "/api/browse") {
@@ -5340,13 +5363,9 @@ server.listen(PORT, HOST, () => {
   console.log(`  cenima bridge: ${CENIMA_PY ? path.basename(CENIMA_PY) : "off"}`);
   console.log(`  EgyDead (Cloudflare): ${egydeadCookie() ? "cookie ready" : "refreshing in background"}\n`);
 
-  // Warm the most-visited rows so the first visit is cache-hot.
+  // Warm only the lightweight suggestion index. The old browse warm-up fanned
+  // out to ~60 upstream calls on 0.2 vCPU and is no longer on the main path.
   setTimeout(() => {
-    Promise.allSettled([
-      browseGroup("world", 0),
-      browseGroup("anime", 0),
-      browseGroup("movie", 0),
-    ]);
     try { ensureSuggestDocs(); } catch {}
   }, 300).unref?.();
 

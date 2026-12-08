@@ -1,5 +1,5 @@
 /* ABYSS service worker: app shell, catalog SWR, image cache. */
-const VERSION = "abyss-v48";
+const VERSION = "abyss-v53";
 const IMAGE_CACHE = "abyss-img-v1";
 const API_CACHE = "abyss-api-v1";
 const ASSET_CACHE = "abyss-asset-v1";
@@ -45,9 +45,13 @@ async function safePut(cacheName, request, response) {
   } catch {}
 }
 
-async function staleWhileRevalidate(request, cacheName, max) {
+async function staleWhileRevalidate(request, cacheName, max, maxAgeMs = 45000) {
   const cache = await caches.open(cacheName);
   const cached = await cache.match(request);
+  if (cached) {
+    const date = Date.parse(cached.headers.get("date") || "");
+    if (Number.isFinite(date) && Date.now() - date < maxAgeMs) return cached;
+  }
   const network = fetch(request)
     .then((res) => {
       if (res && res.ok) {

@@ -858,9 +858,9 @@ def mangalek_info(id_or_url: str, lang: str = "ar"):
                 "kind": "manga", "source": "mangalek", "id": slug,
                 "title": fallback.get("title") or slug.replace("-", " ").title(),
                 "author": "", "cover": fallback.get("cover") or "",
-                "description": "Manga Lek's in-app reader is warming up on this server. The latest chapters below open directly on Manga Lek.",
+                "description": "Manga Lek's latest chapters open directly on the source. Use the source page for the complete archive.",
                 "genres": [], "status": "", "type": "Manga", "url": url,
-                "chapters": chapters, "chapterCount": len(chapters), "lang": lang,
+                "chapters": chapters, "chapterCount": 0, "partial": True, "lang": lang,
             }
         raise RuntimeError(f"Manga Lek could not load this title: {exc}") from exc
 
