@@ -146,10 +146,11 @@ def novelphoenix_chapters(slug: str, page: int = 1):
         if not match:
             continue
         number = match.group(1)
+        chapter_title = text_of(a.select_one(".chapter-title")) or text_of(a) or f"Chapter {number}"
         all_chapters.append({
             "id": number,
             "number": float(number) if "." in number else int(number),
-            "title": text_of(a) or f"Chapter {number}",
+            "title": chapter_title,
             "url": abs_url(NOVELPHOENIX, href),
         })
     for a in soup.select('a[href*="page="]'):

@@ -2028,8 +2028,8 @@ main { min-height: 62vh; }
   .detail__in { grid-template-columns: minmax(0, 1fr) 190px; }
 }
 @media (max-width: 720px) {
-  .chip { min-height: 40px; padding-block: 8px; }
-  .read-tabs a { min-height: 40px; display: inline-flex; align-items: center; }
+  .chip { min-height: 44px; padding-block: 9px; }
+  .read-tabs a { min-height: 44px; display: inline-flex; align-items: center; }
   .reader-nav a, .reader-back, .reader-bottom .text-link { min-height: 44px; display: inline-flex; align-items: center; }
   .hero { min-height: min(82svh, 680px); }
   .hero__in { padding-block: 92px 42px; }

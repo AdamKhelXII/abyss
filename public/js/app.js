@@ -3608,6 +3608,12 @@ const READ_SOURCES = [
   { id: "xoxocomics", kind: "comic", name: "XOXO Comics", mark: "XO", lang: "en", label: "DC · Marvel · indie", blurb: "Western comics, issues and full page readers.", lists: [["popular", "Popular"], ["latest", "Latest"], ["all", "All comics"]] },
 ];
 const readSourceMeta = (id) => READ_SOURCES.find((source) => source.id === id) || null;
+const READ_SOURCE_NAMES = {
+  novelphoenix: "NovelPhoenix",
+  gutenberg: "Project Gutenberg",
+  shamela: "Shamela",
+};
+const readSourceName = (id) => readSourceMeta(id)?.name || READ_SOURCE_NAMES[id] || id;
 const readCount = (value, singular, plural) => `${Number(value || 0).toLocaleString()} ${Number(value) === 1 ? singular : plural}`;
 
 function readImage(url) {
@@ -3633,11 +3639,17 @@ function readCover(item) {
 }
 
 async function readerCall(action, payload) {
-  const res = await fetch(`/api/read/${action}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+  let res;
+  try {
+    res = await fetch(`/api/read/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(45000),
+    });
+  } catch {
+    throw new Error("The library is taking too long to respond. Check your connection and try again.");
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || "Reader request failed");
   return data;
@@ -3874,7 +3886,7 @@ async function viewReadDetail(params) {
       <div class="wrap read-detail__in">
         <div class="read-detail__cover"><span class="read-detail__fallback">${esc(readInitials(info.title))}</span>${info.cover ? `<img src="${readImage(info.cover)}" alt="${esc(info.title)}" onerror="this.remove()" />` : ""}</div>
         <div class="read-detail__copy">
-          <span class="eyebrow">${esc(label)} · ${esc(readSourceMeta(source)?.name || source)}</span>
+          <span class="eyebrow">${esc(label)} · ${esc(readSourceName(source))}</span>
           <h1 dir="auto">${esc(info.title)}</h1>
           <div class="detail__meta">
             ${info.author ? `<span class="pill">${esc(info.author)}</span>` : ""}
@@ -3885,7 +3897,7 @@ async function viewReadDetail(params) {
           ${info.description ? `<p class="read-detail__desc" dir="auto">${esc(info.description)}</p>` : ""}
           ${(info.genres || []).length ? `<div class="read-genres">${info.genres.slice(0, 8).map((g) => `<span>${esc(g)}</span>`).join("")}</div>` : ""}
           <div class="read-detail__actions">
-            ${continueChapter ? `<a class="btn" href="${esc(startHref)}"${startExternal ? ' target="_blank" rel="noopener"' : ""}>${startExternal ? `Read on ${esc(readSourceMeta(source)?.name || "source")}` : saved ? "Continue reading" : "Start reading"}${startExternal ? " ↗" : ""}</a>` : ""}
+            ${continueChapter ? `<a class="btn" href="${esc(startHref)}"${startExternal ? ' target="_blank" rel="noopener"' : ""}>${startExternal ? `Read on ${esc(readSourceName(source))}` : saved ? "Continue reading" : "Start reading"}${startExternal ? " ↗" : ""}</a>` : ""}
             <a class="btn btn--ghost" href="#/read">Back to library</a>
             ${info.url ? `<a class="btn btn--ghost" href="${esc(info.url)}" target="_blank" rel="noopener">Source</a>` : ""}
           </div>

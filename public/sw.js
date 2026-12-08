@@ -1,5 +1,5 @@
 /* ABYSS service worker: app shell, catalog SWR, image cache. */
-const VERSION = "abyss-v54";
+const VERSION = "abyss-v55";
 const IMAGE_CACHE = "abyss-img-v1";
 const API_CACHE = "abyss-api-v1";
 const ASSET_CACHE = "abyss-asset-v1";
