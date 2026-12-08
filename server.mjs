@@ -1,0 +1,4958 @@
+/**
+ * ABYSS — server
+ * Arabic-first catalog browser, cast metadata, AI search and watch parties.
+ *
+ * Catalog:  Arabic-Nuvio (github.com/SafaaSalam/Arabic-Nuvio)
+ * Anime:    the Arabic sites ani-cli-arabic targets, via the same providers
+ * Cast:     TMDB, Jikan (MAL), TVmaze
+ * Search:   NVIDIA NIM chat + embeddings (optional key), local parser fallback
+ * Parties:  zero-dependency SSE room state
+ *
+ * Node 18+.
+ */
+
+import http from "node:http";
+import https from "node:https";
+import zlib from "node:zlib";
+import crypto from "node:crypto";
+import os from "node:os";
+import { lookup } from "node:dns/promises";
+import { readFile, mkdir, writeFile, rename, readdir } from "node:fs/promises";
+import { readFileSync, existsSync } from "node:fs";
+import { spawn } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
+const PUBLIC = path.join(__dirname, "public");
+const SYNC_DIR = path.join(__dirname, "data", "sync");
+const SYNC_CODE_RE = /^[A-Za-z0-9_-]{6,32}$/;
+
+async function syncRead(code) {
+  if (!SYNC_CODE_RE.test(code)) return null;
+  try {
+    return JSON.parse(await readFile(path.join(SYNC_DIR, `${code}.json`), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+const syncLocks = new Map();
+
+async function syncWrite(code, doc) {
+  await mkdir(SYNC_DIR, { recursive: true });
+  const file = path.join(SYNC_DIR, `${code}.json`);
+  if (!existsSync(file)) {
+    const files = await readdir(SYNC_DIR).catch(() => []);
+    if (files.length >= 500) throw Object.assign(new Error("sync limit"), { status: 507 });
+  }
+  const run = async () => {
+    const tmp = `${file}.${crypto.randomUUID()}.tmp`;
+    await writeFile(tmp, JSON.stringify(doc), "utf8");
+    await rename(tmp, file);
+  };
+  const prev = syncLocks.get(code) || Promise.resolve();
+  const next = prev.catch(() => {}).then(run);
+  syncLocks.set(code, next);
+  try {
+    await next;
+  } finally {
+    if (syncLocks.get(code) === next) syncLocks.delete(code);
+  }
+}
+
+/* Minimal .env loader (no dependency). */
+try {
+  for (const line of readFileSync(path.join(__dirname, ".env"), "utf8").split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Za-z0-9_]+)\s*=\s*(.*)\s*$/);
+    if (m && !process.env[m[1]]) process.env[m[1]] = m[2].replace(/^["']|["']$/g, "");
+  }
+} catch {}
+
+const PORT = Number(process.env.PORT || 4321);
+const NUVIO = "https://raw.githubusercontent.com/SafaaSalam/Arabic-Nuvio/main";
+const CATALOG_TTL = 10 * 60 * 1000;
+const META_TTL = 60 * 60 * 1000;
+const PAGE = 50;
+const UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+const TMDB_KEY = process.env.TMDB_API_KEY || "8265bd1679663a7ea12ac168da84d2e8";
+const TMDB_LANG = process.env.TMDB_LANG || "en-US";
+const TMDB = "https://api.themoviedb.org/3";
+const IMG = "https://image.tmdb.org/t/p";
+// Nuvio providers read this global when mapping IMDb/TMDB ids.
+globalThis.TMDB_API_KEY = TMDB_KEY;
+
+const WYZIE_KEY = process.env.WYZIE_API_KEY || "";
+const OPENSUBS_KEY = process.env.OPENSUBTITLES_API_KEY || "";
+const OPENSUBS_USER = process.env.OPENSUBTITLES_USER || "";
+const OPENSUBS_PASS = process.env.OPENSUBTITLES_PASS || "";
+
+/* Optional: the real cenima-cli (github.com/np4abdou1/cenima-cli) as a resolver. */
+const CENIMA_PY =
+  process.env.CENIMA_PYTHON ||
+  [
+    path.join(__dirname, ".venv", "Scripts", "python.exe"),
+    path.join(__dirname, ".venv", "bin", "python"),
+  ].find((p) => existsSync(p)) ||
+  (process.platform === "win32" ? "python" : "python3");
+const CENIMA_BRIDGE = path.join(__dirname, "tools", "cenima_bridge.py");
+
+const NV_KEY = process.env.NVIDIA_API_KEY || "";
+const NV_BASE = (process.env.NVIDIA_BASE_URL || "https://integrate.api.nvidia.com/v1").replace(/\/+$/, "");
+const NV_CHAT = process.env.NVIDIA_CHAT_MODEL || "nvidia/nemotron-3-ultra-550b-a55b";
+const NV_EMBED = process.env.NVIDIA_EMBED_MODEL || "nvidia/nv-embedqa-e5-v5";
+
+globalThis.SCRAPER_SETTINGS = globalThis.SCRAPER_SETTINGS || {};
+
+/* ------------------------------------------------------------------ */
+/* Catalog rows                                                        */
+/* ------------------------------------------------------------------ */
+
+const ROWS = [
+  { id: "arabic_latest_movies", type: "movie", group: "movie", title: "New movies", note: "Latest" },
+  { id: "arabic_trending_now", type: "movie", group: "movie", title: "Trending", note: "Trending" },
+  { id: "arabic_top_10_week", type: "movie", group: "movie", title: "Top 10 this week", note: "Top 10" },
+  { id: "arabic_latest_additions", type: "movie", group: "movie", title: "Newly added", note: "New" },
+  { id: "src_cinemana_movies", type: "movie", group: "movie", title: "Cinemana — Movies", note: "Cinemana" },
+  { id: "src_akwam_movies", type: "movie", group: "movie", title: "Akwam — Movies", note: "Akwam" },
+  { id: "src_aflaam_movies", type: "movie", group: "movie", title: "Movies — Arabic", note: "Aflaam" },
+  { id: "src_egybet_movies", type: "movie", group: "movie", title: "EgyBet — Movies", note: "EGYBET" },
+  { id: "src_myseed_movies", type: "movie", group: "movie", title: "MySeed — Movies", note: "MySeed" },
+  { id: "src_tuktukcima_movies", type: "movie", group: "movie", title: "TukTuk Cinema", note: "TukTuk" },
+  { id: "src_aflamstream_movies", type: "movie", group: "movie", title: "AflamStream", note: "AflamStream" },
+  { id: "src_flixmomo_movies", type: "movie", group: "movie", title: "FlixMomo", note: "FlixMomo" },
+  { id: "akwam_arabic_movies", type: "movie", group: "movie", title: "Akwam — Arabic movies", note: "Akwam Arabic" },
+  { id: "ako_arabic_movies", type: "movie", group: "movie", title: "AKO — Arabic movies", note: "ShoofLive", ako: { type: "movie", id: "shooflive-arabic-movies" } },
+  { id: "ako_classic_movies", type: "movie", group: "movie", title: "AKO — Classics", note: "ShoofVod", ako: { type: "movie", id: "shoofvod-classic-movies" } },
+  { id: "krtoon_new_movies", type: "movie", group: "movie", title: "Classic Cartoons — Movies", note: "Krtoon", krtoon: { type: "movie", id: "stardima-new-movies" } },
+  { id: "krtoon_classic_movies", type: "movie", group: "movie", title: "Classic Cartoons — Classics", note: "Krtoon", krtoon: { type: "movie", id: "stardima-classic-movies" } },
+  { id: "src_moviesdrive_movies", type: "movie", group: "movie", title: "MoviesDrive — Movies", note: "MoviesDrive" },
+  { id: "src_bollyflix_movies", type: "movie", group: "movie", title: "Bollyflix — Movies", note: "Bollyflix" },
+  { id: "src_moviesmod_movies", type: "movie", group: "movie", title: "Moviesmod — Movies", note: "Moviesmod" },
+
+  { id: "arabic_latest_series", type: "series", group: "series", title: "New series", note: "Latest" },
+  { id: "arabic_new_episodes_today", type: "series", group: "series", title: "New episodes today", note: "New episodes" },
+  { id: "src_cinemana_series", type: "series", group: "series", title: "Cinemana — Series", note: "Cinemana" },
+  { id: "src_akwam_series", type: "series", group: "series", title: "Akwam — Series", note: "Akwam" },
+  { id: "src_aflaam_series", type: "series", group: "series", title: "Aflaam — Series", note: "Aflaam" },
+  { id: "src_3isk_series", type: "series", group: "series", title: "Qissat Ishq — Turkish", note: "3isk" },
+  { id: "src_alooytv_series", type: "series", group: "series", title: "Alwy TV", note: "AlooyTv" },
+  { id: "src_shahidwbas_series", type: "series", group: "series", title: "Shahid — Ramadan", note: "ShahidWBas" },
+  { id: "src_lodynet_series", type: "series", group: "series", title: "LodyNet — Drama", note: "LodyNet" },
+  { id: "src_aia2tv_series", type: "series", group: "series", title: "Asia2TV", note: "Asia2TV" },
+  { id: "src_krmzy_series", type: "series", group: "series", title: "Krmzy — Turkish", note: "Krmzy" },
+  { id: "src_5tv_series", type: "series", group: "series", title: "5TV", note: "5TV" },
+  { id: "src_qdrama_series", type: "series", group: "series", title: "Q-Drama", note: "QDrama" },
+  { id: "src_egybet_series", type: "series", group: "series", title: "EgyBet — Series", note: "EGYBET" },
+  { id: "src_myseed_series", type: "series", group: "series", title: "MySeed — Series", note: "MySeed" },
+  { id: "src_flixmomo_series", type: "series", group: "series", title: "FlixMomo — Series", note: "FlixMomo" },
+  { id: "src_moviesdrive_series", type: "series", group: "series", title: "MoviesDrive — Series", note: "MoviesDrive" },
+  { id: "src_bollyflix_series", type: "series", group: "series", title: "Bollyflix — Series", note: "Bollyflix" },
+  { id: "src_moviesmod_series", type: "series", group: "series", title: "Moviesmod — Series", note: "Moviesmod" },
+  { id: "alooy_gulf_ramadan", type: "series", group: "series", title: "Alwy — Gulf drama", note: "Alooy Gulf" },
+  { id: "alooy_arabic_ramadan", type: "series", group: "series", title: "Alwy — Arabic drama", note: "Alooy Arabic" },
+  { id: "alooy_turkish_series", type: "series", group: "series", title: "Alwy — Turkish series", note: "Alooy Turkish" },
+  { id: "akwam_arabic_series", type: "series", group: "series", title: "Akwam — Arabic series", note: "Akwam Arabic" },
+  { id: "aflamstream_series", type: "series", group: "series", title: "AflamStream — Series", note: "AflamStream" },
+  { id: "ako_arabic_series", type: "series", group: "series", title: "AKO — Arabic series", note: "ShoofLive", ako: { type: "series", id: "shooflive-arabic-series" } },
+  { id: "ako_ramadan", type: "series", group: "series", title: "AKO — Ramadan", note: "ShoofLive", ako: { type: "series", id: "shooflive-ramadan" } },
+  { id: "ako_turkish", type: "series", group: "series", title: "AKO — Turkish", note: "ShoofVod", ako: { type: "series", id: "shoofvod-turkish" } },
+  { id: "ako_anime", type: "series", group: "anime", title: "AKO — Anime", note: "StarDima", ako: { type: "series", id: "stardima-series" } },
+  { id: "krtoon_new_series", type: "series", group: "anime", title: "Classic Cartoons — New series", note: "Krtoon", krtoon: { type: "series", id: "stardima-new" } },
+  { id: "krtoon_classic_series", type: "series", group: "anime", title: "Classic Cartoons — Classics", note: "Krtoon", krtoon: { type: "series", id: "stardima-classic" } },
+  { id: "krtoon_cartoon_network", type: "series", group: "anime", title: "Classic Cartoons — Cartoon Network", note: "Krtoon", krtoon: { type: "series", id: "stardima-cn" } },
+
+  { id: "src_anim3rb_series", type: "series", group: "anime", title: "Anime3rb", note: "Anime3rb" },
+  { id: "src_anime4up_series", type: "series", group: "anime", title: "Anime4Up", note: "Anime4Up" },
+  { id: "src_witanime_series", type: "series", group: "anime", title: "WitAnime", note: "WitAnime" },
+  { id: "src_animephoenix_series", type: "series", group: "anime", title: "Anime Phoenix", note: "Anime Phoenix" },
+  { id: "src_animerco_series", type: "series", group: "anime", title: "Animerco", note: "Animerco" },
+];
+
+/* Worldwide catalog rows, powered by TMDB with Arabic metadata. */
+const WORLD_ROWS = [
+  { id: "world_trending", group: "world", type: "movie", title: "Trending worldwide", note: "Trending", tmdb: { path: "/trending/all/week", media: "mixed" } },
+  { id: "world_popular_movies", group: "world", type: "movie", title: "Popular worldwide movies", note: "Popular", tmdb: { path: "/movie/popular", media: "movie" } },
+  { id: "world_top_movies", group: "world", type: "movie", title: "Top rated", note: "Top rated", tmdb: { path: "/movie/top_rated", media: "movie" } },
+  { id: "world_now_playing", group: "world", type: "movie", title: "In cinemas now", note: "Now playing", tmdb: { path: "/movie/now_playing", media: "movie" } },
+  { id: "world_upcoming", group: "world", type: "movie", title: "Coming soon", note: "Upcoming", tmdb: { path: "/movie/upcoming", media: "movie" } },
+  { id: "world_popular_tv", group: "world", type: "series", title: "Popular global series", note: "Popular", tmdb: { path: "/tv/popular", media: "tv" } },
+  { id: "world_top_tv", group: "world", type: "series", title: "Top rated — Series", note: "Top rated", tmdb: { path: "/tv/top_rated", media: "tv" } },
+  { id: "world_airing_tv", group: "world", type: "series", title: "Airing now", note: "Airing", tmdb: { path: "/tv/airing_today", media: "tv" } },
+  { id: "world_korean", group: "world", type: "series", title: "Korean", note: "Korea", tmdb: { path: "/discover/tv", media: "tv", params: { with_original_language: "ko", sort_by: "popularity.desc", "vote_count.gte": "40" } } },
+  { id: "world_turkish", group: "world", type: "series", title: "Turkish", note: "Türkiye", tmdb: { path: "/discover/tv", media: "tv", params: { with_original_language: "tr", sort_by: "popularity.desc", "vote_count.gte": "20" } } },
+  { id: "world_indian", group: "world", type: "movie", title: "Indian", note: "India", tmdb: { path: "/discover/movie", media: "movie", params: { with_original_language: "hi", sort_by: "popularity.desc", "vote_count.gte": "40" } } },
+  { id: "world_japanese", group: "world", type: "series", title: "Japanese", note: "Japan", tmdb: { path: "/discover/tv", media: "tv", params: { with_original_language: "ja", sort_by: "popularity.desc", "vote_count.gte": "20" } } },
+  { id: "world_spanish", group: "world", type: "movie", title: "Spanish", note: "España", tmdb: { path: "/discover/movie", media: "movie", params: { with_original_language: "es", sort_by: "popularity.desc", "vote_count.gte": "40" } } },
+  { id: "world_french", group: "world", type: "movie", title: "French", note: "France", tmdb: { path: "/discover/movie", media: "movie", params: { with_original_language: "fr", sort_by: "popularity.desc", "vote_count.gte": "40" } } },
+  { id: "world_arabic_intl", group: "world", type: "movie", title: "Arabic international", note: "Arabic", tmdb: { path: "/discover/movie", media: "movie", params: { with_original_language: "ar", sort_by: "popularity.desc", "vote_count.gte": "5" } } },
+  { id: "world_documentary", group: "world", type: "movie", title: "Documentary", note: "Documentary", tmdb: { path: "/discover/movie", media: "movie", params: { with_genres: "99", sort_by: "popularity.desc", "vote_count.gte": "50" } } },
+];
+
+/* Generated genre/country rows: the library gets very large cheaply. */
+const MOVIE_GENRES = [
+  ["action", "Action", 28], ["comedy", "Comedy", 35], ["drama", "Drama", 18],
+  ["horror", "Horror", 27], ["scifi", "Sci-Fi", 878], ["romance", "Romance", 10749],
+  ["animation", "Animation", 16], ["thriller", "Thriller", 53], ["crime", "Crime", 80],
+  ["family", "Family", 10751], ["mystery", "Mystery", 9648], ["adventure", "Adventure", 12],
+  ["fantasy", "Fantasy", 14], ["war", "War", 10752], ["history", "History", 36],
+  ["music", "Music", 10402], ["western", "Western", 37],
+];
+for (const [key, label, gid] of MOVIE_GENRES) {
+  WORLD_ROWS.push({
+    id: `world_m_${key}`, group: "world", type: "movie", title: label, note: "Genre",
+    tmdb: { path: "/discover/movie", media: "movie", params: { with_genres: String(gid), sort_by: "popularity.desc", "vote_count.gte": "100" } },
+  });
+}
+
+const TV_GENRES = [
+  ["action", "Action series", 10759], ["comedy", "Comedy series", 35],
+  ["drama", "Drama series", 18], ["mystery", "Mystery series", 9648],
+  ["scifi", "Sci-Fi series", 10765], ["animation", "Animation series", 16],
+  ["reality", "Reality shows", 10764],
+];
+for (const [key, label, gid] of TV_GENRES) {
+  WORLD_ROWS.push({
+    id: `world_tv_${key}`, group: "world", type: "series", title: label, note: "Genre",
+    tmdb: { path: "/discover/tv", media: "tv", params: { with_genres: String(gid), sort_by: "popularity.desc", "vote_count.gte": "80" } },
+  });
+}
+
+const COUNTRIES = [
+  ["de", "DE", "German"], ["it", "IT", "Italian"], ["zh", "CN", "Chinese"], ["ru", "RU", "Russian"],
+  ["pt", "PT", "Portuguese"], ["es", "ES", "Spanish"], ["mx", "MX", "Mexican"], ["th", "TH", "Thai"],
+  ["id", "ID", "Indonesian"], ["tl", "PH", "Filipino"], ["da", "DK", "Danish"], ["nl", "NL", "Dutch"],
+  ["pl", "PL", "Polish"], ["sv", "SE", "Swedish"],
+];
+for (const [code, cc, label] of COUNTRIES) {
+  WORLD_ROWS.push({
+    id: `world_c_${code}`, group: "world", type: "movie", title: label, note: "Country",
+    tmdb: { path: "/discover/movie", media: "movie", params: { with_origin_country: cc, sort_by: "popularity.desc", "vote_count.gte": "40" } },
+  });
+}
+
+/* Anime catalog via AniList (free, no key). */
+const ANIME_ROWS = [
+  { id: "anilist_trending", group: "anime", type: "series", title: "Trending anime worldwide", note: "AniList", anilist: { sort: "TRENDING_DESC" } },
+  { id: "anilist_popular", group: "anime", type: "series", title: "Popular anime", note: "Popular", anilist: { sort: "POPULARITY_DESC" } },
+  { id: "anilist_top", group: "anime", type: "series", title: "Top rated", note: "Top rated", anilist: { sort: "SCORE_DESC" } },
+  { id: "anilist_action", group: "anime", type: "series", title: "Action anime", note: "Action", anilist: { sort: "POPULARITY_DESC", genre: "Action" } },
+  { id: "anilist_romance", group: "anime", type: "series", title: "Romance anime", note: "Romance", anilist: { sort: "POPULARITY_DESC", genre: "Romance" } },
+  { id: "anilist_comedy", group: "anime", type: "series", title: "Comedy anime", note: "Comedy", anilist: { sort: "POPULARITY_DESC", genre: "Comedy" } },
+  { id: "anilist_fantasy", group: "anime", type: "series", title: "Fantasy anime", note: "Fantasy", anilist: { sort: "POPULARITY_DESC", genre: "Fantasy" } },
+];
+
+const ALL_ROWS = [...ROWS, ...WORLD_ROWS, ...ANIME_ROWS];
+
+const SEARCH_ROWS = new Set(ROWS.map((r) => r.id));
+
+/* ------------------------------------------------------------------ */
+/* Providers                                                           */
+/* ------------------------------------------------------------------ */
+
+const PROVIDERS = {
+  // Curated: only sources that answered with real streams in testing (Oct 2026).
+  // Everything else in providers/ is kept for reference but disabled.
+  movie: ["akwam", "aflaam", "flixmomo", "cimacloud", "ako", "krtoon", "carateen"],
+  series: ["akwam", "3isk", "flixmomo", "cimacloud", "aia2tv", "alooy", "qdrama", "shahidwbas", "ako", "krtoon", "carateen"],
+  anime: ["anicli", "flixmomo", "krtoon"],
+};
+for (const k of Object.keys(PROVIDERS)) PROVIDERS[k] = [...new Set(PROVIDERS[k])];
+
+// Provider prefixes whose own scraper no longer works; resolution falls back to
+// title-based sources (Akwam/EgyDead) with a short budget.
+const DEAD_PROVIDER_PREFIXES = new Set([
+  "myseed", "krmzy", "egybet", "lodynet", "5tv", "aflamstream", "tuniflix", "tuktukcima", "tukcima",
+  "moviesdrive", "bollyflix", "moviesmod", "cee", "mycima", "wecima", "cimaclub", "cimalight", "cimatn",
+  "eseek", "oscartv", "viu", "faselhd", "faselhd2", "fasselhd", "qfilm", "starzplay", "ahwaktv",
+  "vegamovies", "egydeadca", "shahid4u", "topcinema", "tuniflexblog", "elif", "bristege",
+  "anim3rb", "anime4up", "witanime", "animephoenix", "animerco", "animerift", "animewitcher", "dima-toon",
+]);
+
+/* Providers that keep failing are benched for a while instead of costing 8 s each time. */
+const providerHealth = new Map();
+const PROVIDER_COOLDOWN = 10 * 60 * 1000;
+
+function providerReady(pid) {
+  const h = providerHealth.get(pid);
+  return !h || !h.until || Date.now() > h.until;
+}
+
+function providerOk(pid, ms) {
+  providerHealth.set(pid, { fails: 0, until: 0, ms: ms || 0, ok: (providerHealth.get(pid)?.ok || 0) + 1 });
+}
+
+function providerFail(pid) {
+  const h = providerHealth.get(pid) || { fails: 0, ok: 0 };
+  h.fails = (h.fails || 0) + 1;
+  if (h.fails >= 3) h.until = Date.now() + 3 * 60 * 1000;
+  providerHealth.set(pid, h);
+}
+
+function providerRank(pid) {
+  const order = PROVIDERS.movie;
+  const i = order.indexOf(pid);
+  return i === -1 ? 99 : i;
+}
+
+const providerCache = new Map();
+function loadProvider(id) {
+  if (providerCache.has(id)) return providerCache.get(id);
+  let mod = null;
+  try {
+    mod = require(path.join(__dirname, "providers", `${id}.js`));
+  } catch (err) {
+    console.warn(`[provider] ${id}: ${err.message}`);
+  }
+  providerCache.set(id, mod);
+  return mod;
+}
+
+/* ------------------------------------------------------------------ */
+/* HTTP helpers                                                        */
+/* ------------------------------------------------------------------ */
+
+const cache = new Map();
+function capMap(map, max) {
+  while (map.size > max) map.delete(map.keys().next().value);
+}
+const searchCache = new Map();
+const smartCache = new Map();
+const suggestCache = new Map();
+const inflight = new Map();
+
+async function fetchJson(url, { timeout = 12000, ttl = CATALOG_TTL } = {}) {
+  const hit = cache.get(url);
+  if (hit && Date.now() - hit.at < ttl) return hit.data;
+  if (inflight.has(url)) return inflight.get(url);
+
+  const p = (async () => {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), timeout);
+    try {
+      const res = await fetch(url, {
+        signal: ctrl.signal,
+        headers: { "User-Agent": UA, Accept: "application/json" },
+      });
+      if (!res.ok) return hit ? hit.data : null;
+      const data = await res.json();
+      cache.set(url, { at: Date.now(), data });
+      capMap(cache, 3000);
+      return data;
+    } catch {
+      return hit ? hit.data : null;
+    } finally {
+      clearTimeout(t);
+      inflight.delete(url);
+    }
+  })();
+
+  inflight.set(url, p);
+  return p;
+}
+
+const AR_DIACRITICS = /[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED]/g;
+function norm(s) {
+  return String(s || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\u0131/g, "i")
+    .replace(/\u0130/g, "i")
+    .replace(/[\u0660-\u0669]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0x0660 + 48))
+    .replace(/[\u06F0-\u06F9]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0x06F0 + 48))
+    .replace(/\u0640/g, "")
+    .replace(AR_DIACRITICS, "")
+    .replace(/[\u0623\u0625\u0622\u0671]/g, "\u0627")
+    .replace(/\u0649/g, "\u064a")
+    .replace(/\u0629/g, "\u0647")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+const STOP = new Set([
+  "في", "من", "على", "عن", "مع", "الى", "إلى", "بعد", "قبل", "عام", "سنة",
+  "حديث", "جديد", "افلام", "أفلام", "مسلسلات", "انمي", "أنمي", "مشاهده", "مشاهدة",
+  "اون", "لاين", "مترجم", "مدبلج", "the", "a", "an", "of", "and", "movie",
+  "film", "series", "show", "فيلم", "مسلسل",
+]);
+
+function normQuery(s) {
+  return norm(s)
+    .split(/\s+/)
+    .map((w) => (w.length > 4 && /[\u0600-\u06FF]/.test(w) ? w.replace(/([\u0600-\u06FF])\1$/, "$1") : w))
+    .join(" ");
+}
+
+const LOCAL_STORE_DIR = path.join(__dirname, "data", "nuvio-store");
+// Full Nuvio store snapshots (data/store in the upstream repo) indexed by row id.
+// They hold far more titles than the published 50-item catalog pages.
+const LOCAL_ROW_FILES = {
+  src_cinemana_movies: ["cinemana_newly_movies", "cinemana_mov_release_desc", "cinemana_mov_views_desc"],
+  src_cinemana_series: ["cinemana_newly_series", "cinemana_ser_release_desc", "cinemana_ser_views_desc"],
+  src_akwam_movies: ["akwam_latest_movies", "akwam_arabic_movies"],
+  src_akwam_series: ["akwam_latest_series", "akwam_arabic_series"],
+  src_aflaam_movies: ["aflaam_movies"],
+  src_aflaam_series: ["aflaam_series"],
+  src_3isk_series: ["3isk_turkish_series", "3isk_latest_episodes"],
+  src_alooytv_series: ["alooy_latest_series", "alooy_gulf_ramadan", "alooy_arabic_ramadan", "alooy_turkish_series"],
+  src_shahidwbas_series: ["shahidwbas_latest"],
+  src_lodynet_series: ["lodynet_latest"],
+  src_aia2tv_series: ["asia2tv_drama"],
+  src_krmzy_series: ["krmzy_series"],
+  src_5tv_series: ["5tv_featured"],
+  src_qdrama_series: ["qdrama_series"],
+  src_egybet_movies: ["egybet_movies"],
+  src_egybet_series: ["egybet_series"],
+  src_myseed_movies: ["myseed_movies"],
+  src_myseed_series: ["myseed_series"],
+  src_flixmomo_movies: ["flixmomo_movies"],
+  src_flixmomo_series: ["flixmomo_series"],
+  src_tuktukcima_movies: ["tuktukcima_recent"],
+  src_aflamstream_movies: ["aflamstream_movies"],
+  src_anim3rb_series: ["anim3rb_latest"],
+  src_anime4up_series: ["anime4up_latest"],
+  src_animerco_series: ["animerco_latest"],
+  src_witanime_series: ["witanime_latest"],
+  src_animephoenix_series: ["animephoenix_latest"],
+  src_moviesdrive_movies: ["moviesdrive_movies"],
+  src_moviesdrive_series: ["moviesdrive_series"],
+  src_bollyflix_movies: ["bollyflix_movies"],
+  src_bollyflix_series: ["bollyflix_series"],
+  src_moviesmod_movies: ["moviesmod_movies"],
+  src_moviesmod_series: ["moviesmod_series"],
+  // Curated shelves that only exist in the store snapshots.
+  alooy_gulf_ramadan: ["alooy_gulf_ramadan"],
+  alooy_arabic_ramadan: ["alooy_arabic_ramadan"],
+  alooy_turkish_series: ["alooy_turkish_series"],
+  akwam_arabic_movies: ["akwam_arabic_movies"],
+  akwam_arabic_series: ["akwam_arabic_series"],
+  aflamstream_series: ["aflamstream_series"],
+};
+const localStoreCache = new Map();
+
+function episodeBaseName(name) {
+  return cleanReleaseName(String(name || ""))
+    .replace(/\s*(?:الحلقة|الحلقه|حلقة|حلقه|Episode)\s*[\d\u0660-\u0669]+[\s\S]*$/i, " ")
+    .replace(/\s*[-–|]\s*[^-–|]*$/," ")
+    .replace(/^\s*(?:مشاهدة|مسلسل|فيلم)\s+/," ")
+    .replace(/\s{2,}/g," ")
+    .trim();
+}
+const EPISODE_FEED_ROWS = new Set(["src_qdrama_series", "src_shahidwbas_series", "src_3isk_series"]);
+
+async function refreshStoreSnapshots() {
+  let files = [];
+  try { files = (await readdir(LOCAL_STORE_DIR)).filter((f) => f.endsWith(".json")); } catch { return 0; }
+  let ok = 0;
+  for (const file of files) {
+    try {
+      const res = await fetch(`${NUVIO}/data/store/${file}`, { signal: AbortSignal.timeout(12000) });
+      if (!res.ok) continue;
+      const text = await res.text();
+      const doc = JSON.parse(text);
+      if (!Array.isArray(doc.items)) continue;
+      const tmp = path.join(LOCAL_STORE_DIR, `${file}.tmp`);
+      await writeFile(tmp, text, "utf8");
+      await rename(tmp, path.join(LOCAL_STORE_DIR, file));
+      ok += 1;
+    } catch {}
+  }
+  if (ok) localStoreCache.clear();
+  return ok;
+}
+
+async function localRowItems(rowId) {
+  const files = LOCAL_ROW_FILES[rowId];
+  if (!files) return null;
+  if (localStoreCache.has(rowId)) return localStoreCache.get(rowId);
+  const seen = new Set();
+  let items = [];
+  for (const file of files) {
+    try {
+      const doc = JSON.parse(await readFile(path.join(LOCAL_STORE_DIR, `${file}.json`), "utf8"));
+      for (const it of doc.items || []) {
+        if (!it?.id || seen.has(it.id)) continue;
+        seen.add(it.id);
+        items.push(it);
+      }
+    } catch {}
+  }
+  // Episode feeds (QDrama / ShahidWBas) publish one card per episode; keep one
+  // card per series so browse/search show titles instead of episode spam.
+  if (EPISODE_FEED_ROWS.has(rowId) && items.length) {
+    const byName = new Map();
+    for (const it of items) {
+      const base = episodeBaseName(it.name) || it.name;
+      if (!byName.has(base)) byName.set(base, { ...it, name: base });
+    }
+    items = [...byName.values()];
+  }
+  localStoreCache.set(rowId, items);
+  return items;
+}
+
+async function catalogPage(type, id, skip = 0) {
+  const local = await localRowItems(id);
+  if (local) return local.slice(skip, skip + PAGE);
+  const base = `${NUVIO}/addon/catalog/${type}/${id}`;
+  const url = skip > 0 ? `${base}/skip=${skip}.json` : `${base}.json`;
+  const data = await fetchJson(url);
+  return Array.isArray(data?.metas) ? data.metas : [];
+}
+
+const itemIndex = new Map();
+function remember(items, group) {
+  for (const it of items) {
+    if (!it?.id) continue;
+    if (group) it._group = group;
+    itemIndex.set(it.id, it);
+    if (itemIndex.size > 20000) itemIndex.delete(itemIndex.keys().next().value);
+  }
+}
+
+function inferGroup(id, item) {
+  if (item?._group) return item._group;
+  const s = String(id || "");
+  if (/^(mal:|anilist:)/i.test(s)) return "anime";
+  if (/^(akwam_series|shahidwbas|3isk|alooy|krmzy|aia2tv|5tv|qdrama|egybet_series|myseed_series|cinemana_series|aflaam_series)/i.test(s)) return "series";
+  if (/^(akwam_movie|myseed_|tuktuk|tuniflix|aflamstream|cinemana_)/i.test(s) || /_movies?$/i.test(s)) return "movie";
+  return item?.type === "series" ? "series" : "movie";
+}
+
+function itemPayload(item) {
+  return { ...publicItem(item), group: inferGroup(item?.id, item) };
+}
+
+function decodeEntities(s) {
+  return String(s || "")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">");
+}
+
+const JUNK_ID = /^replaymatch_/i;
+// Arabic has no \b, so match the word anywhere followed by a number.
+const EPISODE_NAME = /(?:الحلقة|الحلقه|حلقة|حلقه|Episode)\s*[\d\u0660-\u0669]+/i;
+const RELEASE_TAG = /\|\s*(?:480|720|1080|2160)p\b|\b(?:WEB[- ]?DL|WEBRip|BluRay|HDTV|HDCAM|Dual Audio|ESub|MSub)\b/i;
+const junkItem = (it) => JUNK_ID.test(it?.id || "") || EPISODE_NAME.test(it?.name || "");
+
+// Release names from Indian/aggregator sites embed quality, audio and size tags.
+// Keep the title and drop the tags instead of hiding the whole row.
+function cleanReleaseName(name) {
+  let s = String(name || "");
+  s = s.replace(/\[[^\]]*\]/g, " ").replace(/\{[^}]*\}/g, " ");
+  s = s.replace(/\b(?:WEB[- ]?DL|WEBRip|BluRay|BDRip|HDTV|HDCAM|HDRip|DVDRip|PRE[- ]?DVD)\b/gi, " ");
+  s = s.replace(/\b(?:ESubs?|MSubs?|Dual Audio|Multi Audio|ORG|English Audio|Korean Audio|Spanish Audio|Hindi Dubbed|x264|x265|HEVC|AAC|DD2\.0|DD5\.1|10bit|4K)\b/gi, " ");
+  s = s.replace(/\b(?:480|540|720|1080|2160)p\b/gi, " ");
+  s = s.replace(/\b(?:NETFLIX|AMAZON|AMZN|PRIME(?: VIDEO)?|DISNEY\+?|HULU|HBO(?: MAX)?|SONYLIV|ZEE5|HOTSTAR|JIOCINEMA|APPLE ?TV\+?)\b/gi, " ");
+  s = s.replace(/\bWEB\s*Series\b/gi, " ");
+  s = s.replace(/\(?(?:Ep|Episode)\s*\d+\s*Added\)?/gi, " ");
+  s = s.replace(/\b\d+(?:\.\d+)?\s*(?:MB|GB)\b/gi, " ");
+  s = s.replace(/\b(?:Full Movie|Full Series|Complete Series)\b/gi, " ");
+  s = s.replace(/^\s*(?:مشاهدة|فيلم|مسلسل)\s+/i, " ");
+  s = s.replace(/\(\s*\)/g, " ");
+  s = s.replace(/\s*[|·]\s*(?=[|·]|$)/g, " ");
+  s = s.replace(/\s{2,}/g, " ");
+  s = s.replace(/[\s|·–-]+$/, "").replace(/[({\[]+$/, "").trim();
+  return s || String(name || "");
+}
+
+const TITLE_DROP = new Set([
+  "مسلسل", "فيلم", "مترجم", "مدبلج", "المترجم", "المدبلج", "الجزء", "مشاهدة",
+  "series", "movie", "dubbed", "subtitled", "season",
+]);
+
+function titleKey(name) {
+  return cleanReleaseName(name)
+    .toLowerCase()
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/\u0131/g, "i")
+    .replace(/[\u0623\u0625\u0622\u0671]/g, "\u0627")
+    .replace(/\u0649/g, "\u064a").replace(/\u0629/g, "\u0647")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .split(/\s+/)
+    .filter((w) => w && !TITLE_DROP.has(w) && !/^ج\d+$/.test(w))
+    .join("");
+}
+
+function itemKey(it) {
+  const y = String(it?.releaseInfo || it?.year || "").slice(0, 4);
+  const type = /series|tv/i.test(it?.type || "") ? "series" : "movie";
+  return `${type}|${titleKey(it?.name)}|${/^\d{4}$/.test(y) ? y : ""}`;
+}
+
+function inferType(it) {
+  const id = String(it?.id || "");
+  if (/(?:^|_)series(?:__|_|$)/i.test(id) || /selary/i.test(id) || /episode/i.test(id)) return "series";
+  if (/(?:^|_)movies?(?:__|_|$)/i.test(id) || /^film/i.test(id)) return "movie";
+  return it?.type === "series" ? "series" : "movie";
+}
+
+function safeImageUrl(url) {
+  const s = String(url || "").trim();
+  if (!s || s.length > 2048) return "";
+  if (!/^(?:https?:\/\/|\/(?!\/))/i.test(s)) return "";
+  if (/["'<>\\\s]/.test(s)) return "";
+  return s;
+}
+
+function publicItem(it) {
+  const imdb = /^tt\d+$/i.test(it.id || "") ? it.id : it.imdb_id || "";
+  return {
+    id: it.id,
+    imdb,
+    type: inferType(it),
+    name: cleanReleaseName(decodeEntities(it.name || "")),
+    original: it.original || "",
+    poster: safeImageUrl(it.poster),
+    background: safeImageUrl(it.background || it.landscapePoster || it.poster),
+    description: decodeEntities(it.description || ""),
+    year: it.releaseInfo || it.year || "",
+    rating: it.imdbRating || it.rating || "",
+    genres: Array.isArray(it.genres) ? it.genres : [],
+  };
+}
+
+/* ---------------- TMDB worldwide catalog ---------------- */
+
+let GENRES = { movie: new Map(), tv: new Map() };
+let GENRE_IDS = { movie: new Map(), tv: new Map() };
+let genresReady = null;
+
+function ensureGenres() {
+  if (!genresReady) {
+    genresReady = (async () => {
+      try {
+        const urls = [
+          `${TMDB}/genre/movie/list?api_key=${TMDB_KEY}&language=${TMDB_LANG}`,
+          `${TMDB}/genre/tv/list?api_key=${TMDB_KEY}&language=${TMDB_LANG}`,
+          `${TMDB}/genre/movie/list?api_key=${TMDB_KEY}&language=en-US`,
+          `${TMDB}/genre/tv/list?api_key=${TMDB_KEY}&language=en-US`,
+        ];
+        const [mAr, tAr, mEn, tEn] = await Promise.all(urls.map((u) => fetchJson(u, { ttl: 24 * 3600 * 1000 })));
+        GENRES = {
+          movie: new Map((mAr?.genres || []).map((g) => [g.id, g.name])),
+          tv: new Map((tAr?.genres || []).map((g) => [g.id, g.name])),
+        };
+        GENRE_IDS = {
+          movie: new Map((mEn?.genres || []).map((g) => [String(g.name).toLowerCase(), g.id])),
+          tv: new Map((tEn?.genres || []).map((g) => [String(g.name).toLowerCase(), g.id])),
+        };
+      } catch {}
+    })();
+  }
+  return genresReady;
+}
+
+function tmdbToItem(r, media) {
+  if (!r || !r.id) return null;
+  const isTv = media === "tv" || r.media_type === "tv";
+  const map = isTv ? GENRES.tv : GENRES.movie;
+  const genres = (r.genre_ids || []).map((id) => map.get(id)).filter(Boolean);
+  return {
+    id: String(r.id),
+    tmdb: r.id,
+    type: isTv ? "series" : "movie",
+    name: r.title || r.name || r.original_title || r.original_name || "",
+    original: r.original_title || r.original_name || "",
+    poster: r.poster_path ? `${IMG}/w342${r.poster_path}` : "",
+    background: r.backdrop_path ? `${IMG}/w780${r.backdrop_path}` : "",
+    description: r.overview || "",
+    releaseInfo: String(r.release_date || r.first_air_date || "").slice(0, 4),
+    imdbRating: r.vote_average ? String(Number(r.vote_average).toFixed(1)) : "",
+    genres,
+    lang: r.original_language || "",
+    popularity: Number(r.popularity) || 0,
+    group: "world",
+  };
+}
+
+async function tmdbPage(row, page) {
+  await ensureGenres();
+  const params = new URLSearchParams({
+    api_key: TMDB_KEY,
+    language: TMDB_LANG,
+    page: String(Math.min(Math.max(page, 1), 500)),
+    include_adult: "false",
+    ...(row.tmdb.params || {}),
+  });
+  const data = await fetchJson(`${TMDB}${row.tmdb.path}?${params}`, { ttl: 30 * 60 * 1000 });
+  return (data?.results || []).map((r) => tmdbToItem(r, row.tmdb.media)).filter(Boolean);
+}
+
+async function tmdbSearchType(q, media = "tv", page = 1, lang = TMDB_LANG) {
+  if (!q) return [];
+  await ensureGenres();
+  const params = new URLSearchParams({
+    api_key: TMDB_KEY,
+    language: lang,
+    query: q,
+    page: String(page),
+    include_adult: "false",
+  });
+  const endpoint = media === "movie" ? "movie" : "tv";
+  const data = await fetchJson(`${TMDB}/search/${endpoint}?${params}`, { ttl: 10 * 60 * 1000 });
+  return (data?.results || []).map((r) => tmdbToItem(r, media)).filter(Boolean);
+}
+
+async function tmdbSearch(q, page = 1) {
+  await ensureGenres();
+  const params = new URLSearchParams({
+    api_key: TMDB_KEY,
+    language: TMDB_LANG,
+    query: q,
+    page: String(page),
+    include_adult: "false",
+  });
+  const data = await fetchJson(`${TMDB}/search/multi?${params}`, { ttl: 10 * 60 * 1000 });
+  return (data?.results || [])
+    .filter((r) => r.media_type !== "person")
+    .map((r) => tmdbToItem(r, r.media_type))
+    .filter(Boolean);
+}
+
+async function tmdbPersonSearch(q) {
+  const params = new URLSearchParams({
+    api_key: TMDB_KEY,
+    language: TMDB_LANG,
+    query: q,
+    include_adult: "false",
+  });
+  const data = await fetchJson(`${TMDB}/search/person?${params}`, { ttl: 10 * 60 * 1000 });
+  const wanted = norm(q);
+  return (data?.results || [])
+    .filter((p) => Number(p.popularity || 0) >= 1 || norm(p.name) === wanted)
+    .sort((a, b) => Number(b.popularity || 0) - Number(a.popularity || 0))
+    .slice(0, 4)
+    .map((p) => ({
+      id: p.id,
+      name: p.name,
+      profile: p.profile_path ? `${IMG}/w185${p.profile_path}` : "",
+      known: p.known_for_department || "",
+    }));
+}
+
+async function tmdbPersonCredits(personId) {
+  if (!personId) return [];
+  const d = await fetchJson(
+    `${TMDB}/person/${personId}?api_key=${TMDB_KEY}&language=${TMDB_LANG}&append_to_response=combined_credits`,
+    { ttl: META_TTL },
+  );
+  return (d?.combined_credits?.cast || [])
+    .filter((c) => c.media_type === "movie" || c.media_type === "tv")
+    .filter((c) => !(c.genre_ids || []).some((g) => g === 10767 || g === 10763 || g === 10764))
+    .sort((a, b) => Number(b.popularity || 0) - Number(a.popularity || 0))
+    .slice(0, 20)
+    .map((c) => tmdbToItem(c, c.media_type))
+    .filter(Boolean);
+}
+
+async function cinemetaSearch(q) {
+  const out = [];
+  for (const type of ["movie", "series"]) {
+    try {
+      const data = await fetchJson(
+        `https://v3-cinemeta.strem.io/catalog/${type}/top/search=${encodeURIComponent(q)}.json`,
+        { ttl: 10 * 60 * 1000 },
+      );
+      for (const m of data?.metas || []) {
+        if (!m?.id || !/^tt\d+$/i.test(m.id)) continue;
+        out.push({
+          id: m.id,
+          type: type === "series" ? "series" : "movie",
+          name: m.name || "",
+          poster: m.poster || "",
+          background: m.background || m.poster || "",
+          description: m.description || "",
+          releaseInfo: String(m.releaseInfo || m.year || "").slice(0, 4),
+          imdbRating: m.imdbRating || "",
+          genres: Array.isArray(m.genres) ? m.genres : [],
+          tmdb: null,
+          group: "world",
+        });
+      }
+    } catch {}
+  }
+  return out;
+}
+
+async function tmdbItemById(id, type) {
+  await ensureGenres();
+  const media = type === "series" ? "tv" : "movie";
+  const d = await fetchJson(`${TMDB}/${media}/${id}?api_key=${TMDB_KEY}&language=${TMDB_LANG}`, { ttl: META_TTL });
+  if (!d) return null;
+  return tmdbToItem({ ...d, genre_ids: (d.genres || []).map((g) => g.id) }, media);
+}
+
+async function imdbFromTmdb(id, type) {
+  if (!/^\d+$/.test(String(id))) return /^tt\d+$/i.test(String(id)) ? String(id) : "";
+  const media = type === "series" ? "tv" : "movie";
+  const d = await fetchJson(`${TMDB}/${media}/${id}/external_ids?api_key=${TMDB_KEY}`, { ttl: META_TTL });
+  return d?.imdb_id || "";
+}
+
+async function resolveTmdbId(id, type) {
+  if (/^tt\d+$/i.test(String(id))) {
+    const found = await tmdbFind(id);
+    return found ? { tmdb: found.tmdb, media: found.media } : null;
+  }
+  if (/^\d+$/.test(String(id))) return { tmdb: String(id), media: type === "series" ? "tv" : "movie" };
+  return null;
+}
+
+function genreId(name, media) {
+  const map = GENRE_IDS[media] || GENRE_IDS.movie;
+  const target = String(name || "").toLowerCase().trim();
+  if (!target) return null;
+  if (map.has(target)) return map.get(target);
+  for (const [label, id] of map.entries()) {
+    if (label.includes(target) || target.includes(label)) return id;
+  }
+  return null;
+}
+
+async function tmdbFiltered({
+  type = "any",
+  genres = [],
+  language = "",
+  yearFrom = null,
+  yearTo = null,
+  pages = 2,
+  startPage = 1,
+  sort = "popularity",
+} = {}) {
+  await ensureGenres();
+  const mediaList = type === "movie" ? ["movie"] : type === "series" ? ["tv"] : ["movie", "tv"];
+  const out = [];
+
+  for (const media of mediaList) {
+    const gids = genres.map((g) => genreId(g, media)).filter(Boolean);
+    // A genre TMDB only knows for movies (e.g. Horror on TV) must not return
+    // unfiltered popular TV just because with_genres was omitted.
+    if (genres.length && !gids.length) continue;
+
+    for (let page = startPage; page < startPage + pages; page++) {
+      const sortBy =
+        sort === "az"
+          ? media === "movie" ? "original_title.asc" : "name.asc"
+          : sort === "rating"
+            ? "vote_average.desc"
+            : sort === "newest"
+              ? media === "movie" ? "primary_release_date.desc" : "first_air_date.desc"
+              : "popularity.desc";
+      const params = new URLSearchParams({
+        api_key: TMDB_KEY,
+        language: TMDB_LANG,
+        page: String(page),
+        sort_by: sortBy,
+        include_adult: "false",
+        "vote_count.gte": sort === "rating" ? "50" : "20",
+      });
+      if (gids.length) params.set("with_genres", gids.join(","));
+      if (language) params.set("with_original_language", language);
+      if (yearFrom) params.set(media === "movie" ? "primary_release_date.gte" : "first_air_date.gte", `${yearFrom}-01-01`);
+      if (yearTo) params.set(media === "movie" ? "primary_release_date.lte" : "first_air_date.lte", `${yearTo}-12-31`);
+
+      const data = await fetchJson(`${TMDB}/discover/${media}?${params}`, { ttl: 30 * 60 * 1000 });
+      for (const r of data?.results || []) {
+        const item = tmdbToItem(r, media);
+        if (item) out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
+const ANILIST = "https://graphql.anilist.co";
+const ANILIST_QUERY = `query($page:Int,$perPage:Int,$sort:[MediaSort],$genre:String){
+  Page(page:$page,perPage:$perPage){
+    media(type:ANIME, sort:$sort, genre:$genre, isAdult:false){
+      id idMal title{romaji english native}
+      coverImage{extraLarge large} bannerImage
+      description(asHtml:false) seasonYear averageScore genres format
+    }
+  }
+}`;
+
+async function anilistPage(row, page) {
+  try {
+    const res = await fetch(ANILIST, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        query: ANILIST_QUERY,
+        variables: {
+          page: Math.min(Math.max(page, 1), 500),
+          perPage: 25,
+          sort: [row.anilist.sort || "POPULARITY_DESC"],
+          genre: row.anilist.genre || null,
+        },
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const list = data?.data?.Page?.media || [];
+    return list
+      .filter((m) => m.idMal)
+      .map((m) => ({
+        id: `mal:${m.idMal}`,
+        mal: m.idMal,
+        type: m.format === "MOVIE" ? "movie" : "series",
+        name: m.title?.english || m.title?.romaji || m.title?.native || "",
+        poster: m.coverImage?.extraLarge || m.coverImage?.large || "",
+        background: m.bannerImage || m.coverImage?.extraLarge || "",
+        description: String(m.description || "").replace(/<[^>]+>/g, "").slice(0, 700),
+        releaseInfo: m.seasonYear ? String(m.seasonYear) : "",
+        imdbRating: m.averageScore ? (m.averageScore / 10).toFixed(1) : "",
+        genres: m.genres || [],
+        lang: "ja",
+        group: "anime",
+      }));
+  } catch {
+    return [];
+  }
+}
+
+const ANILIST_ONE = `query($id:Int,$idMal:Int){
+  Media(id:$id, idMal:$idMal, type:ANIME){
+    id idMal title{romaji english native}
+    coverImage{extraLarge large} bannerImage
+    description(asHtml:false) seasonYear averageScore genres format
+  }
+}`;
+
+async function anilistMedia({ id, idMal }) {
+  try {
+    const res = await fetch(ANILIST, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ query: ANILIST_ONE, variables: { id: id || null, idMal: idMal || null } }),
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.data?.Media || null;
+  } catch {
+    return null;
+  }
+}
+
+const AKO_BASE = "https://akotv.sweenyxq.me";
+async function akoCatalogPage(type, catalogId, skip = 0) {
+  const url = `${AKO_BASE}/catalog/${type}/${catalogId}${skip > 0 ? `/skip=${skip}` : ""}.json`;
+  const data = await fetchJson(url, { ttl: 10 * 60 * 1000 });
+  return (Array.isArray(data?.metas) ? data.metas : []).map((m) => ({
+    id: `ako_${m.id}`,
+    type: type === "series" ? "series" : "movie",
+    name: m.name || "",
+    poster: m.poster || "",
+    background: m.background || m.poster || "",
+    description: m.description || "",
+    releaseInfo: String(m.releaseInfo || m.year || "").slice(0, 4),
+    imdbRating: m.imdbRating || "",
+    genres: Array.isArray(m.genres) ? m.genres : Array.isArray(m.genre) ? m.genre : [],
+    tmdb: null,
+  }));
+}
+
+const KRTOON_BASE = "https://krtoonzaman.albranmaze7.workers.dev";
+async function krtoonCatalogPage(type, catalogId, skip = 0) {
+  const url = `${KRTOON_BASE}/catalog/${type}/${catalogId}${skip > 0 ? `/skip=${skip}` : ""}.json`;
+  const data = await fetchJson(url, { ttl: 10 * 60 * 1000 });
+  return (Array.isArray(data?.metas) ? data.metas : []).map((m) => {
+    const info = String(m.releaseInfo || "");
+    const year = info.match(/\d{4}/)?.[0] || "";
+    const rating = info.match(/★\s*([\d.]+)/)?.[1] || "";
+    return {
+      id: `krtoon_${m.id}`,
+      type: type === "series" ? "series" : "movie",
+      name: m.name || "",
+      poster: m.poster || "",
+      background: m.background || m.poster || "",
+      description: m.description || "",
+      releaseInfo: year,
+      imdbRating: rating,
+      genres: Array.isArray(m.genres) ? m.genres : [],
+      tmdb: null,
+    };
+  });
+}
+
+async function fetchRowPage(row, skip) {
+  if (row.krtoon) return krtoonCatalogPage(row.krtoon.type, row.krtoon.id, skip);
+  if (row.ako) return akoCatalogPage(row.ako.type, row.ako.id, skip);
+  if (row.tmdb) return tmdbPage(row, Math.floor(skip / PAGE) + 1);
+  if (row.anilist) return anilistPage(row, Math.floor(skip / PAGE) + 1);
+  return catalogPage(row.type, row.id, skip);
+}
+
+/* ------------------------------------------------------------------ */
+/* Browse / search                                                     */
+/* ------------------------------------------------------------------ */
+
+const browseCache = new Map();
+
+async function browseGroup(group = "world", page = 0) {
+  const BROWSE_MAX_PAGE = 79; // 80 pages, then "end of list"
+  const cacheKey = `${group}:${page}`;
+  const cached = browseCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < 60_000) return cached.data;
+  if (page > BROWSE_MAX_PAGE) return { items: [], page, hasMore: false };
+  const rows = ALL_ROWS.filter((r) => r.group === group);
+  const skip = page * PAGE;
+  const lists = await Promise.all(rows.map((r) => fetchRowPage(r, skip)));
+
+  const seen = new Set();
+  const titleYears = new Map();
+  const items = [];
+  let hasMore = false;
+
+  lists.forEach((list, i) => {
+    if (rows[i]?.tmdb || rows[i]?.anilist) {
+      if (page < BROWSE_MAX_PAGE) hasMore = true;
+    } else if (list.length >= PAGE && page < BROWSE_MAX_PAGE) {
+      hasMore = true;
+    }
+    for (const it of list) {
+      if (!it?.id || seen.has(it.id) || junkItem(it)) continue;
+      const type = /series|tv/i.test(it.type || "") ? "series" : "movie";
+      const base = `${type}|${titleKey(it.name)}`;
+      const y = String(it.releaseInfo || it.year || "").slice(0, 4);
+      const year = /^\d{4}$/.test(y) ? y : "";
+      if (base !== `${type}|`) {
+        const years = titleYears.get(base);
+        if (!years) titleYears.set(base, [year]);
+        else if (!year || years.includes("") || years.includes(year)) continue;
+        else years.push(year);
+      }
+      seen.add(it.id);
+      items.push(it);
+    }
+  });
+
+  // Native catalogs are finite (usually 250 items). Once they are exhausted,
+  // keep movie/series shelves alive with TMDB discovery instead of dead-ending.
+  if ((group === "movie" || group === "series") && page >= 4) {
+    try {
+      const more = await tmdbFiltered({
+        type: group === "movie" ? "movie" : "series",
+        genres: [],
+        language: "",
+        yearFrom: null,
+        yearTo: null,
+        pages: 1,
+        startPage: page + 1,
+        sort: "popular",
+      });
+      for (const it of more) {
+        if (!it?.id || seen.has(it.id) || junkItem(it)) continue;
+        seen.add(it.id);
+        items.push(it);
+      }
+      if (more.length) hasMore = true;
+    } catch {}
+  }
+
+  remember(items, group);
+  const data = {
+    items: items.map((it) => ({ ...publicItem(it), group, tmdb: it.tmdb || null })),
+    page,
+    hasMore: hasMore && items.length > 0 && page < BROWSE_MAX_PAGE,
+  };
+  if (browseCache.size > 100) browseCache.clear();
+  browseCache.set(cacheKey, { at: Date.now(), data });
+  return data;
+}
+
+function decodeSlug(id) {
+  let value = String(id || "").replace(/~([0-9a-f]{2})/gi, "%$1");
+  try { value = decodeURIComponent(value); } catch {}
+  return value.replace(/[_\-]+/g, " ").replace(/\b(series|movie|watch|php|embed)\b/gi, " ");
+}
+
+const SEARCH_INDEX_FILE = path.join(__dirname, "data", "search-index.json");
+let searchIndex = [];
+let searchIndexAt = 0;
+let searchIndexBuild = null;
+
+try {
+  const doc = JSON.parse(readFileSync(SEARCH_INDEX_FILE, "utf8"));
+  if (Array.isArray(doc?.items) && doc.items.length) {
+    searchIndex = doc.items;
+    searchIndexAt = Number(doc.at) || 0;
+  }
+} catch {}
+
+function indexTokens(query) {
+  return String(query || "")
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 1 && !STOP.has(t));
+}
+
+function matchesIndex(item, query, tokens) {
+  if (!item?.key) return false;
+  if (item.key.includes(query)) return true;
+  return tokens.length > 0 && tokensMatchText(item.key, tokens);
+}
+
+let suggestDocs = [];
+let suggestDocsAt = 0;
+function ensureSuggestDocs() {
+  if (suggestDocs.length && suggestDocsAt === searchIndexAt) return suggestDocs;
+  suggestDocs = searchIndex.map((it) => ({
+    it,
+    n: norm(it.name || ""),
+    alt: norm(it.original || ""),
+    key: it.key || "",
+  }));
+  suggestDocsAt = searchIndexAt;
+  return suggestDocs;
+}
+
+async function buildSearchIndex() {
+  if (searchIndexBuild) return searchIndexBuild;
+  searchIndexBuild = (async () => {
+    const out = [];
+    const seen = new Map();
+    let cursor = 0;
+    const rows = [...ALL_ROWS];
+    const addList = (list, row) => {
+      for (const it of list) {
+        if (!it?.id || junkItem(it)) continue;
+        const dup = seen.get(it.id);
+        if (dup) {
+          if (!dup.groups.includes(row.group)) dup.groups.push(row.group);
+          continue;
+        }
+        const pub = publicItem(it);
+        const itemGroup = row.group === "anime"
+          ? "anime"
+          : pub.type === "series" ? "series" : pub.type === "movie" ? "movie" : row.group;
+        const item = {
+          ...pub,
+          original: it.original || "",
+          popularity: Number(it.popularity) || 0,
+          _group: itemGroup,
+          groups: [itemGroup, row.group].filter((g, i, a) => a.indexOf(g) === i),
+          tmdb: it.tmdb || null,
+          key: norm(`${pub.name} ${it.original || ""} ${pub.year || ""} ${pub.description} ${it.id || ""} ${decodeSlug(it.id)}`),
+        };
+        seen.set(it.id, item);
+        out.push(item);
+      }
+    };
+    const jobs = rows.map((row) => async () => {
+      // Local store rows are indexed in full (they hold thousands of titles).
+      const local = await localRowItems(row.id);
+      if (local) {
+        for (let i = 0; i < local.length; i += PAGE) addList(local.slice(i, i + PAGE), row);
+        return;
+      }
+      // TMDB/AniList rows get 3 pages; remote provider rows 5 pages (250 items).
+      const skips = row.tmdb || row.anilist
+        ? [0, PAGE, PAGE * 2]
+        : [0, PAGE, PAGE * 2, PAGE * 3, PAGE * 4];
+      for (const skip of skips) {
+        let list = [];
+        try {
+          list = await withTimeout(fetchRowPage(row, skip), 9000);
+        } catch {
+          list = [];
+        }
+        addList(list, row);
+      }
+    });
+    const worker = async () => {
+      while (cursor < jobs.length) await jobs[cursor++]().catch(() => {});
+    };
+    await Promise.all(Array.from({ length: 6 }, worker));
+    // Never replace a healthy index with a partial scrape.
+    if (out.length >= 300 && (out.length >= searchIndex.length * 0.6 || !searchIndex.length)) {
+      const tmp = `${SEARCH_INDEX_FILE}.tmp`;
+      await writeFile(tmp, JSON.stringify({ at: Date.now(), items: out }), "utf8").catch(() => {});
+      await rename(tmp, SEARCH_INDEX_FILE).catch(() => {});
+      searchIndex = out;
+      searchIndexAt = Date.now();
+    }
+    searchIndexBuild = null;
+    return out;
+  })().catch(() => {
+    searchIndexBuild = null;
+    return searchIndex;
+  });
+  return searchIndexBuild;
+}
+
+async function searchRows(query, { perRowPages = 1, maxRows = 0, timeoutMs = 4000 } = {}) {
+  let rows = [...ROWS, ...ANIME_ROWS].filter((r) => SEARCH_ROWS.has(r.id) || ANIME_ROWS.includes(r));
+  const priority = (id) => (/akwam|cinemana|arabic_latest|alooy|aflaam|flixmomo|3isk|myseed|egybet|aia2tv/.test(id) ? 0 : 1);
+  rows.sort((a, b) => priority(a.id) - priority(b.id));
+  if (maxRows > 0) rows = rows.slice(0, maxRows);
+  const jobs = [];
+  for (const r of rows) {
+    if (r.anilist || r.tmdb) continue;
+    for (let p = 0; p < perRowPages; p++) jobs.push(withTimeout(catalogPage(r.type, r.id, p * PAGE), timeoutMs));
+  }
+  const lists = await Promise.all(jobs);
+  const all = lists.flat();
+  remember(all);
+  return all.filter((it) => !junkItem(it));
+}
+
+/* ------------------------------------------------------------------ */
+/* NVIDIA smart search                                                 */
+/* ------------------------------------------------------------------ */
+
+const GENRES_AR = {
+  action: ["اكشن", "أكشن", "حركة", "action"],
+  drama: ["دراما", "drama"],
+  comedy: ["كوميدي", "كوميديا", "comedy"],
+  horror: ["رعب", "horror"],
+  "sci-fi": ["خيال علمي", "sci-fi", "science fiction"],
+  romance: ["رومانسي", "رومانسية", "romance"],
+  crime: ["جريمة", "crime"],
+  thriller: ["اثارة", "إثارة", "thriller"],
+  animation: ["انيميشن", "رسوم متحركة", "animation"],
+  anime: ["انمي", "أنمي", "anime"],
+  documentary: ["وثائقي", "documentary"],
+  family: ["عائلي", "family"],
+  mystery: ["غموض", "mystery"],
+  adventure: ["مغامرة", "adventure"],
+};
+
+const LANGS = [
+  [/(امريكي|أمريكي|american|english|انجليزي|إنجليزي)/i, "en"],
+  [/(كوري|korean)/i, "ko"],
+  [/(تركي|turkish)/i, "tr"],
+  [/(هندي|hindi|bollywood)/i, "hi"],
+  [/(ياباني|japanese)/i, "ja"],
+  [/(اسباني|إسباني|spanish)/i, "es"],
+  [/(فرنسي|french)/i, "fr"],
+  [/(صيني|chinese)/i, "zh"],
+  [/(ايطالي|إيطالي|italian)/i, "it"],
+  [/(الماني|ألماني|german)/i, "de"],
+  [/(عربي|arabic)/i, "ar"],
+];
+
+function searchVariants(raw) {
+  const value = String(raw || "").trim();
+  const set = new Set([value]);
+  if (/\s/.test(value)) set.add(value.replace(/\s+/g, ""));
+  const swaps = [["ج", "غ"], ["غ", "ج"], ["ي", "ى"], ["ى", "ي"], ["ة", "ه"], ["ه", "ة"], ["أ", "ا"], ["إ", "ا"], ["آ", "ا"]];
+  for (const [from, to] of swaps) {
+    if (value.includes(from)) set.add(value.split(from).join(to));
+  }
+  // Bare alefs are common when typing without a keyboard hamza: add the
+  // hamza-above form for every word-initial alef (TMDB indexes "أبيض", not "ابيض").
+  const hamzated = value.replace(/(^|\s)\u0627/g, "$1\u0623");
+  if (hamzated !== value) set.add(hamzated);
+  // Definite article is often dropped when typing: "هيبة" -> "الهيبة".
+  if (!/\s/.test(value) && value.length > 2) {
+    if (value.startsWith("ال")) set.add(value.slice(2));
+    else set.add(`ال${value}`);
+  }
+  // Strip filler words and years ("قيامة عثمان مترجم", "khel khel mein 2024").
+  const cleaned = value
+    .split(/\s+/)
+    .filter((w) => w && !STOP.has(norm(w)) && !/^(19|20)\d{2}$/.test(w))
+    .join(" ");
+  if (cleaned && cleaned !== value) set.add(cleaned);
+  // Arabic double-letter typo: "الاختيارر" -> "الاختيار".
+  const arTypo = value
+    .split(/\s+/)
+    .map((w) => (w.length > 4 && /[\u0600-\u06FF]/.test(w) ? w.replace(/([\u0600-\u06FF])\1$/, "$1") : w))
+    .join(" ");
+  if (arTypo !== value) set.add(arTypo);
+  // Arabic conjunction: "واسود" -> "اسود" ("حب ابيض واسود" -> "حب ابيض اسود").
+  const deWaw = value.replace(/(^|\s)و(?=[^\s]{3,})/g, "$1");
+  if (deWaw !== value) {
+    set.add(deWaw);
+    set.add(deWaw.replace(/(^|\s)\u0627/g, "$1\u0623"));
+  }
+  return [...set].filter(Boolean).slice(0, 8);
+}
+
+function localParse(q) {
+  const raw = String(q || "");
+  const years = [...raw.matchAll(/\b(19|20)\d{2}\b/g)].map((m) => Number(m[0])).sort((a, b) => a - b);
+  const flat = norm(raw);
+
+  let type = "any";
+  if (/انمي|أنمي|anime/.test(raw)) type = "anime";
+  else if (/مسلسل|series|show|دراما تلفزيونية/.test(raw)) type = "series";
+  else if (/فيلم|movie|film/.test(raw)) type = "movie";
+
+  let language = "";
+  for (const [re, code] of LANGS) if (re.test(raw)) { language = code; break; }
+
+  const genres = [];
+  for (const [key, words] of Object.entries(GENRES_AR)) {
+    if (words.some((w) => flat.includes(norm(w)))) genres.push(key);
+  }
+
+  const keywords = flat
+    .split(/\s+/)
+    .filter((w) =>
+      w &&
+      w.length > 1 &&
+      !STOP.has(w) &&
+      !/^(19|20)\d{2}$/.test(w) &&
+      !LANGS.some(([re]) => re.test(w)) &&
+      !genres.some((g) => GENRES_AR[g].some((x) => norm(x) === w)),
+    );
+
+  return {
+    keywords,
+    type,
+    genres,
+    language: language || null,
+    yearFrom: years.length ? Math.min(...years) : null,
+    yearTo: /بعد|after|since|منذ/.test(raw) ? null : years.length ? Math.max(...years) : null,
+    sort: /احدث|أحدث|latest|new/.test(raw) ? "newest" : "relevance",
+  };
+}
+
+function itemText(it) {
+  const slug = /^\d+$/.test(String(it.id || "")) ? "" : decodeSlug(it.id);
+  return `${it.name || ""} ${it.description || ""} ${(it.genres || []).join(" ")} ${slug}`.slice(0, 700);
+}
+
+// Arabic searchers often omit the conjunction "و" or the article "ال".
+// Compare each token with and without those prefixes.
+function tokenForms(token) {
+  const forms = [token];
+  const noWaw = token.replace(/^و(?=.{3,})/, "");
+  if (noWaw !== token) forms.push(noWaw);
+  const noAl = token.replace(/^ال(?=.{2,})/, "");
+  if (noAl !== token) forms.push(noAl);
+  // "هيبة" should also find "الهيبة".
+  if (!token.startsWith("ال") && token.length > 2) forms.push(`ال${token}`);
+  return forms;
+}
+
+function tokensMatchText(text, tokens) {
+  return tokens.every((t) => tokenForms(t).some((form) => text.includes(form)));
+}
+
+function matchesFilters(it, f) {
+  const flat = norm(itemText(it));
+  const year = Number(String(it.releaseInfo || it.year || "").match(/\d{4}/)?.[0] || 0);
+
+  if (f.type && f.type !== "any") {
+    const want = f.type === "anime" ? "series" : f.type;
+    if (it.type && it.type !== want) return false;
+  }
+  if (f.language) {
+    if (!it.lang || it.lang !== f.language) return false;
+  }
+  if (f.yearFrom && year && year < f.yearFrom) return false;
+  if (f.yearTo && year && year > f.yearTo) return false;
+  if (Array.isArray(f.genres) && f.genres.length) {
+    const hit = f.genres.some((g) => (GENRES_AR[g] || [g]).some((w) => flat.includes(norm(w))));
+    if (!hit) return false;
+  }
+  if (Array.isArray(f.keywords) && f.keywords.length) {
+    const hit = f.keywords.some((k) => flat.includes(norm(k)));
+    if (!hit) return false;
+  }
+  return true;
+}
+
+function scoreItem(it, f) {
+  const flat = norm(itemText(it));
+  let s = 0;
+  for (const k of f.keywords || []) if (flat.includes(norm(k))) s += 8;
+  for (const g of f.genres || []) if ((GENRES_AR[g] || [g]).some((w) => flat.includes(norm(w)))) s += 4;
+  const r = Number(String(it.imdbRating || "").replace(/[^\d.]/g, ""));
+  if (Number.isFinite(r)) s += r / 2;
+  if ((it.description || "").length > 120) s += 1;
+  return s;
+}
+
+async function nvChat(messages, { maxTokens = 900, temperature = 0.1 } = {}) {
+  if (!NV_KEY) return null;
+  const models = [...new Set([NV_CHAT, "nvidia/nemotron-3.5-lightning-30b-a3b", "moonshotai/kimi-k3.1-pro"])];
+  for (const model of models) {
+    try {
+      const res = await fetch(`${NV_BASE}/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${NV_KEY}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model, messages, temperature, max_tokens: maxTokens }),
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      const out = data?.choices?.[0]?.message?.content;
+      if (out && String(out).trim()) return String(out);
+    } catch {}
+  }
+  return null;
+}
+
+async function nvEmbed(texts, inputType) {
+  if (!NV_KEY || !texts.length) return null;
+  try {
+    const res = await fetch(`${NV_BASE}/embeddings`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${NV_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ model: NV_EMBED, input: texts, input_type: inputType, modality: "text" }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return (data?.data || []).map((d) => d.embedding);
+  } catch {
+    return null;
+  }
+}
+
+function cosine(a, b) {
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    na += a[i] * a[i];
+    nb += b[i] * b[i];
+  }
+  return dot / (Math.sqrt(na) * Math.sqrt(nb) || 1);
+}
+
+async function nvidiaParse(q) {
+  const sys = [
+    "You convert a film/TV search query into JSON filters.",
+    "Return ONLY minified JSON, no markdown, with keys:",
+    'keywords (string[], 0-5 Arabic or English content words), type ("movie"|"series"|"anime"|"any"),',
+    'genres (string[], from: action, drama, comedy, horror, sci-fi, romance, crime, thriller, animation, anime, documentary, family, mystery, adventure),',
+    'language (ISO 639-1 code like "en","ko","tr","hi","ja" or null),',
+    "yearFrom (number|null), yearTo (number|null), sort (\"newest\"|\"rating\"|\"relevance\").",
+    "Never invent titles. If unsure, use empty arrays and null.",
+  ].join(" ");
+  const out = await nvChat([
+    { role: "system", content: sys },
+    { role: "user", content: q },
+  ]);
+  if (!out) return null;
+  try {
+    const clean = out.replace(/```json|```/g, "").trim();
+    const start = clean.indexOf("{");
+    const end = clean.lastIndexOf("}");
+    return JSON.parse(clean.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+
+async function smartSearch(q) {
+  const raw = String(q || "").trim();
+  let parsed = null;
+  let engine = "local";
+
+  // These two do not depend on the parsed filters — run them while the model thinks.
+  const directSearch = tmdbSearch(raw, 1).catch(() => []);
+  const qn = norm(raw);
+  const indexedLocal = searchIndex.length
+    ? searchIndex.filter((it) => matchesIndex(it, qn, indexTokens(qn)))
+    : null;
+  const localSearch = indexedLocal && indexedLocal.length
+    ? Promise.resolve(indexedLocal.slice(0, 300))
+    : searchRows(raw, { perRowPages: 1, maxRows: 12, timeoutMs: 3000 }).catch(() => []);
+
+  if (NV_KEY) {
+    parsed = await Promise.race([
+      nvidiaParse(raw),
+      new Promise((resolve) => setTimeout(() => resolve(null), 4500)),
+    ]);
+    if (parsed) engine = "nvidia";
+  }
+  if (!parsed) parsed = localParse(raw);
+
+  parsed.keywords = (parsed.keywords || []).map((k) => String(k)).filter(Boolean).slice(0, 5);
+  if (!parsed.keywords.length && raw.split(/\s+/).filter(Boolean).length <= 4) parsed.keywords = [raw];
+  parsed.genres = (parsed.genres || []).map((g) => String(g).toLowerCase()).slice(0, 4);
+  parsed.type = ["movie", "series", "anime", "any"].includes(parsed.type) ? parsed.type : "any";
+  parsed.yearFrom = Number.isFinite(parsed.yearFrom) ? parsed.yearFrom : null;
+  parsed.yearTo = Number.isFinite(parsed.yearTo) ? parsed.yearTo : null;
+  parsed.language = typeof parsed.language === "string" ? parsed.language.toLowerCase().slice(0, 2) : null;
+  if (!/^[a-z]{2}$/.test(parsed.language || "")) parsed.language = null;
+
+  const initialParsed = JSON.parse(JSON.stringify(parsed));
+
+  const descriptive = (parsed.genres || []).length || parsed.language || parsed.yearFrom || parsed.yearTo;
+  const [discovered, searched, local] = await Promise.all([
+    descriptive
+      ? tmdbFiltered({
+          type: parsed.type,
+          genres: parsed.genres,
+          language: parsed.language || "",
+          yearFrom: parsed.yearFrom,
+          yearTo: parsed.yearTo,
+          pages: 2,
+        }).catch(() => [])
+      : Promise.resolve([]),
+    directSearch,
+    localSearch,
+  ]);
+  const pool = [...discovered, ...searched, ...local];
+  const seen = new Set();
+  const candidates = pool.filter((it) => (seen.has(it.id) ? false : seen.add(it.id)));
+
+  // Relax filters one step at a time until the result set is useful.
+  const ladder = [
+    parsed,
+    { ...parsed, yearFrom: null, yearTo: null },
+    { ...parsed, yearFrom: null, yearTo: null, genres: [] },
+    { ...parsed, yearFrom: null, yearTo: null, genres: [], language: null },
+    { ...parsed, yearFrom: null, yearTo: null, genres: [], language: null, keywords: [] },
+  ];
+
+  let filtered = [];
+  let relaxed = false;
+  for (let i = 0; i < ladder.length; i++) {
+    filtered = candidates.filter((it) => matchesFilters(it, ladder[i]));
+    if (filtered.length >= 6 || i === ladder.length - 1) {
+      relaxed = i > 0;
+      if (relaxed) parsed = ladder[i];
+      break;
+    }
+  }
+
+  filtered.sort((a, b) => {
+    const wanted = norm(raw);
+    const ae = norm(a.name) === wanted ? 1 : 0;
+    const be = norm(b.name) === wanted ? 1 : 0;
+    if (ae !== be) return be - ae;
+    if (descriptive) {
+      const at = a.tmdb ? 1 : 0;
+      const bt = b.tmdb ? 1 : 0;
+      if (at !== bt) return bt - at;
+    }
+    return scoreItem(b, parsed) - scoreItem(a, parsed);
+  });
+  let top = filtered.slice(0, 40);
+
+  if (parsed.sort === "newest") {
+    const yr = (it) => Number(String(it.releaseInfo || it.year || "").match(/\d{4}/)?.[0] || 0);
+    top.sort((a, b) => yr(b) - yr(a));
+  } else if (parsed.sort === "rating") {
+    const rt = (it) => Number(String(it.imdbRating || "").replace(/[^\d.]/g, "")) || 0;
+    top.sort((a, b) => rt(b) - rt(a));
+  }
+
+  // Semantic rerank: one query embedding + one passage batch.
+  if (NV_KEY && top.length > 3) {
+    const docs = top.slice(0, 30);
+    const embeds = Promise.all([
+      nvEmbed([raw], "query"),
+      nvEmbed(docs.map(itemText), "passage"),
+    ]).catch(() => [[], null]);
+    const [qArr, dVecs] = await Promise.race([
+      embeds,
+      new Promise((resolve) => setTimeout(() => resolve([[], null]), 5000)),
+    ]);
+    const qVec = qArr?.[0];
+    if (qVec && dVecs && dVecs.length === docs.length) {
+      const scored = docs.map((it, i) => ({ it, s: cosine(qVec, dVecs[i]) }));
+      scored.sort((a, b) => b.s - a.s);
+      const rest = top.slice(30);
+      top = [...scored.map((x) => x.it), ...rest];
+      engine = "nvidia";
+    }
+  }
+
+  remember(top);
+  const people = await tmdbPersonSearch(raw).catch(() => []);
+  return {
+    engine,
+    parsed,
+    initial: initialParsed,
+    relaxed,
+    people,
+    counts: { discovered: discovered.length, searched: searched.length, local: local.length },
+    items: top.map(publicItem),
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Cast & characters                                                   */
+/* ------------------------------------------------------------------ */
+
+function tmdbImg(p, size = "w185") {
+  return p ? `https://image.tmdb.org/t/p/${size}${p}` : "";
+}
+
+async function tmdbFind(imdbId) {
+  const d = await fetchJson(
+    `https://api.themoviedb.org/3/find/${imdbId}?api_key=${TMDB_KEY}&external_source=imdb_id&language=${TMDB_LANG}`,
+  );
+  if (!d) return null;
+  if (d.movie_results?.length) return { tmdb: d.movie_results[0].id, media: "movie" };
+  if (d.tv_results?.length) return { tmdb: d.tv_results[0].id, media: "tv" };
+  return null;
+}
+
+async function tmdbCredits(tmdbId, media) {
+  const d = await fetchJson(
+    `https://api.themoviedb.org/3/${media}/${tmdbId}?api_key=${TMDB_KEY}&language=${TMDB_LANG}&append_to_response=credits,external_ids`,
+    { ttl: META_TTL },
+  );
+  if (!d) return null;
+
+  const cast = (d.credits?.cast || []).slice(0, 24).map((c) => ({
+    id: c.id,
+    name: c.name,
+    character: c.character || "",
+    photo: tmdbImg(c.profile_path),
+    order: c.order,
+  }));
+
+  const crew = (d.credits?.crew || []);
+  let key = crew.filter((c) => c.job === "Director").map((c) => c.name);
+  if (media === "tv") key = (d.created_by || []).map((c) => c.name);
+  if (!key.length) key = crew.filter((c) => ["Creator", "Writer", "Screenplay"].includes(c.job)).slice(0, 2).map((c) => c.name);
+
+  return {
+    source: "tmdb",
+    title: d.title || d.name || "",
+    overview: d.overview || "",
+    poster: tmdbImg(d.poster_path, "w500"),
+    backdrop: tmdbImg(d.backdrop_path, "w1280"),
+    runtime: d.runtime || (Array.isArray(d.episode_run_time) ? d.episode_run_time[0] : null),
+    seasons: d.number_of_seasons || null,
+    episodes: d.number_of_episodes || null,
+    status: d.status || "",
+    genres: (d.genres || []).map((g) => g.name),
+    cast,
+    keyPeople: key,
+    imdb: d.external_ids?.imdb_id || d.imdb_id || "",
+  };
+}
+
+async function jikanCharacters(malId) {
+  const d = await fetchJson(`https://api.jikan.moe/v4/anime/${malId}/characters`, { ttl: META_TTL });
+  if (!d?.data) return null;
+  return d.data
+    .filter((c) => c.role === "Main" || c.favorites > 20)
+    .slice(0, 20)
+    .map((c) => {
+      const va = (c.voice_actors || []).find((v) => v.language === "Arabic") || (c.voice_actors || [])[0];
+      return {
+        name: c.character?.name || "",
+        character: c.role || "",
+        photo: c.character?.images?.jpg?.image_url || "",
+        voice: va?.person?.name || "",
+        voicePhoto: va?.person?.images?.jpg?.image_url || "",
+      };
+    });
+}
+
+async function jikanFindByTitle(name) {
+  const d = await fetchJson(
+    `https://api.jikan.moe/v4/anime?q=${encodeURIComponent(name)}&limit=1`,
+    { ttl: META_TTL },
+  );
+  return d?.data?.[0]?.mal_id || null;
+}
+
+async function tvmazeCast(name) {
+  const s = await fetchJson(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(name)}`, { ttl: META_TTL });
+  const show = s?.[0]?.show;
+  if (!show) return null;
+  const c = await fetchJson(`https://api.tvmaze.com/shows/${show.id}/cast`, { ttl: META_TTL });
+  if (!Array.isArray(c)) return null;
+  return {
+    source: "tvmaze",
+    title: show.name,
+    overview: String(show.summary || "").replace(/<[^>]+>/g, ""),
+    cast: c.slice(0, 20).map((x) => ({
+      name: x.person?.name || "",
+      character: x.character?.name || "",
+      photo: x.person?.image?.medium || "",
+    })),
+    keyPeople: show.network?.name ? [show.network.name] : [],
+  };
+}
+
+async function getMeta({ id, type, name, malId }) {
+  // 1. Anime → Jikan characters when we can reach a MAL id.
+  if (type === "anime" || String(id).startsWith("mal:") || malId) {
+    const mid = malId || (String(id).startsWith("mal:") ? String(id).slice(4) : null) || (name ? await jikanFindByTitle(name) : null);
+    if (mid) {
+      const chars = await jikanCharacters(mid);
+      const anime = await fetchJson(`https://api.jikan.moe/v4/anime/${mid}`, { ttl: META_TTL });
+      if (chars) {
+        const a = anime?.data;
+        return {
+          source: "jikan",
+          title: a?.title_english || a?.title || name || "",
+          overview: a?.synopsis || "",
+          poster: a?.images?.jpg?.large_image_url || "",
+          backdrop: "",
+          genres: (a?.genres || []).map((g) => g.name),
+          episodes: a?.episodes || null,
+          status: a?.status || "",
+          cast: chars.map((c) => ({
+            name: c.voice || c.name,
+            character: c.name,
+            photo: c.voicePhoto || c.photo,
+          })),
+          keyPeople: [],
+        };
+      }
+    }
+  }
+
+  // 2. TMDB by IMDb id (or numeric id).
+  let found = null;
+  if (/^tt\d+$/i.test(id || "")) found = await tmdbFind(id);
+  else if (/^\d+$/.test(id || "")) found = { tmdb: id, media: type === "movie" ? "movie" : "tv" };
+
+  if (found) {
+    const credits = await tmdbCredits(found.tmdb, found.media);
+    if (credits && credits.cast.length) return credits;
+    if (credits) return credits;
+  }
+
+  // 3. TVmaze by title.
+  if (name) {
+    const tv = await tvmazeCast(name);
+    if (tv?.cast?.length) return tv;
+  }
+  return null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Streams                                                             */
+/* ------------------------------------------------------------------ */
+
+function episodeMatchesStream(s, season, episode, id) {
+  if (season == null && episode == null) return true;
+  if (/watch\.php/i.test(String(id || ""))) return true;
+  const text = `${s?.url || ""} ${s?.title || ""}`;
+  const m = text.match(/S(\d{1,2})[\s._-]?E(\d{1,3})/i);
+  if (!m) return true;
+  if (season != null && Number(m[1]) !== Number(season)) return false;
+  if (episode != null && Number(m[2]) !== Number(episode)) return false;
+  return true;
+}
+
+const SEQUEL_MARKERS = ["rises", "resurrections", "reloaded", "revolutions", "legacy", "forever", "reborn", "resurgence", "next chapter", "part ii", "part 2", "chapter 2"];
+function sequelMismatchStream(s, title) {
+  const wanted = norm(title || "");
+  if (!wanted) return false;
+  const url = String(s?.url || "").toLowerCase().replace(/[._-]+/g, " ");
+  for (const marker of SEQUEL_MARKERS) {
+    if (url.includes(marker) && !wanted.includes(marker)) return true;
+  }
+  return false;
+}
+
+function withTimeout(promise, ms) {  return new Promise((resolve) => {
+    let done = false;
+    const t = setTimeout(() => {
+      if (!done) { done = true; resolve([]); }
+    }, ms);
+    Promise.resolve(promise)
+      .then((v) => {
+        if (!done) { done = true; clearTimeout(t); resolve(Array.isArray(v) ? v : []); }
+      })
+      .catch(() => {
+        if (!done) { done = true; clearTimeout(t); resolve([]); }
+      });
+  });
+}
+
+function cleanStream(s, providerId) {
+  if (!s || !s.url) return null;
+  const url = String(s.url);
+  if (!/^https?:\/\//i.test(url)) return null;
+  if (/aflaam\.com\/uploads\/v\.mp4/i.test(url)) return null;
+  if (/fembed\.com\/api\/source|\/\/ok\.ru\/|mixdrop\.[a-z]+\/e\//i.test(url)) return null;
+  return {
+    url,
+    quality: /^\d{3,4}$/.test(String(s.quality || "").replace(/p$/i, "")) ? String(s.quality || "").replace(/p$/i, "") : "HLS",
+    type: String(s.type || (/\.m3u8(\?|$)/i.test(url) ? "hls" : "mp4")),
+    provider: providerId,
+    headers: s.headers && typeof s.headers === "object" ? s.headers : {},
+    subtitles: Array.isArray(s.subtitles)
+      ? s.subtitles.filter((x) => x?.url).map((x) => ({
+          url: String(x.url), lang: x.lang || "ar", label: x.language || x.name || "Arabic",
+        }))
+      : [],
+    title: s.title || "",
+  };
+}
+
+/* ---------------- cenima-cli bridge ---------------- */
+
+const cleanArg = (a) => String(a ?? "").replace(/\0/g, "").slice(0, 500);
+
+function runCenima(args, timeout = 45000) {
+  if (!CENIMA_PY || !existsSync(CENIMA_BRIDGE)) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let out = "";
+    let done = false;
+    const child = spawn(CENIMA_PY, [CENIMA_BRIDGE, ...args.map(cleanArg)], {
+      cwd: __dirname,
+      windowsHide: true,
+    });
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      finish(null);
+    }, timeout);
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", () => {});
+    child.on("error", () => finish(null));
+    child.on("close", () => {
+      try {
+        const start = out.indexOf("{");
+        finish(start >= 0 ? JSON.parse(out.slice(start)) : null);
+      } catch {
+        finish(null);
+      }
+    });
+  });
+}
+
+let cenimaChecked = null;
+async function cenimaAvailable() {
+  if (!CENIMA_PY) return false;
+  if (cenimaChecked === null) {
+    const status = await runCenima(["status"], 20000);
+    cenimaChecked = !!status?.ok;
+  }
+  return cenimaChecked;
+}
+
+/* ---------------- reader bridge (novels, manga, classics) ---------------- */
+const READER_BRIDGE = path.join(__dirname, "tools", "reader_bridge.py");
+const readerCache = new Map();
+const READER_TTL = 10 * 60 * 1000;
+
+function runReader(args, timeout = 90000) {
+  if (!CENIMA_PY || !existsSync(READER_BRIDGE)) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let out = "";
+    let done = false;
+    const child = spawn(CENIMA_PY, [READER_BRIDGE, ...args.map(cleanArg)], { cwd: __dirname, windowsHide: true });
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      finish(null);
+    }, timeout);
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", () => {});
+    child.on("error", () => finish(null));
+    child.on("close", () => {
+      try {
+        const start = out.indexOf("{");
+        const value = start >= 0 ? JSON.parse(out.slice(start)) : null;
+        finish(value && value.error ? { error: value.error } : value);
+      } catch { finish(null); }
+    });
+  });
+}
+
+async function cachedReader(key, args, timeout = 90000) {
+  const hit = readerCache.get(key);
+  if (hit && Date.now() - hit.at < READER_TTL) return hit.value;
+  const value = await runReader(args, timeout);
+  if (value && !value.error) {
+    readerCache.set(key, { at: Date.now(), value });
+    if (readerCache.size > 300) readerCache.delete(readerCache.keys().next().value);
+  }
+  return value;
+}
+
+const READER_SOURCES = {
+  novel: new Set(["novelphoenix"]),
+  manga: new Set(["mangakakalot", "mangaswat", "mangadex", "mangalek"]),
+  comic: new Set(["mangadex", "xoxocomics"]),
+  classic: new Set(["gutenberg", "shamela"]),
+};
+
+async function titleFromTMDB(id, type, lang = TMDB_LANG) {
+  try {
+    if (/^tt\d+$/i.test(String(id))) {
+      const found = await tmdbFind(id);
+      if (!found) return "";
+      const d = await fetchJson(`${TMDB}/${found.media}/${found.tmdb}?api_key=${TMDB_KEY}&language=${lang}`);
+      return d?.title || d?.name || d?.original_title || "";
+    }
+    if (/^\d+$/.test(String(id))) {
+      const media = type === "series" ? "tv" : "movie";
+      const d = await fetchJson(`${TMDB}/${media}/${id}?api_key=${TMDB_KEY}&language=${lang}`);
+      return d?.title || d?.name || "";
+    }
+  } catch {}
+  return "";
+}
+
+function bestCenimaMatch(results, title) {
+  const target = norm(title);
+  let best = null;
+  let bestScore = -1;
+  for (const r of results || []) {
+    const t = norm(r.title);
+    if (!t) continue;
+    let score = 0;
+    if (t === target) score = 100;
+    else if (t.startsWith(target)) score = 80;
+    else if (target && t.includes(target)) score = 60;
+    else score = target.split(" ").filter((w) => t.includes(w)).length * 8;
+    if (score > bestScore) { bestScore = score; best = r; }
+  }
+  return bestScore > 0 ? best : results?.[0] || null;
+}
+
+async function cenimaStreams({ id, type, season, episode }) {
+  if (!(await cenimaAvailable())) return [];
+  const title = await titleFromTMDB(id, type);
+  if (!title) return [];
+
+  const search = await runCenima(["search", "--query", title]);
+  if (!search?.ok || !Array.isArray(search.results) || !search.results.length) return [];
+
+  const match = bestCenimaMatch(search.results, title);
+  if (!match?.url) return [];
+
+  const args = ["resolve", "--url", match.url];
+  if (season != null) args.push("--season", String(season));
+  if (episode != null) args.push("--episode", String(episode));
+
+  const res = await runCenima(args);
+  if (!res?.ok) return [];
+
+  return (res.streams || []).map((x) => ({
+    url: String(x.url),
+    quality: "HD",
+    type: /\.m3u8(\?|$)/i.test(x.url) ? "hls" : "mp4",
+    provider: "cenima",
+    headers: { Referer: x.referer || match.url, "User-Agent": UA },
+    subtitles: [],
+    title: x.server || "Cenima",
+  }));
+}
+
+const ANIME_BRIDGE = path.join(__dirname, "tools", "anime_bridge.py");
+const animeCache = new Map();
+
+function runAnime(args, timeout = 30000) {
+  if (!CENIMA_PY || !existsSync(ANIME_BRIDGE)) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let out = "";
+    let done = false;
+    const child = spawn(CENIMA_PY, [ANIME_BRIDGE, ...args.map(cleanArg)], { cwd: __dirname, windowsHide: true });
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      finish(null);
+    }, timeout);
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", () => {});
+    child.on("error", () => finish(null));
+    child.on("close", () => {
+      try {
+        const line = out.trim().split(/\r?\n/).filter(Boolean).pop() || "";
+        finish(line.startsWith("{") ? JSON.parse(line) : null);
+      } catch {
+        finish(null);
+      }
+    });
+  });
+}
+
+async function animeStreams({ title, episode = 1, movie = false }) {
+  const cleanTitle = String(title || "").trim();
+  if (!CENIMA_PY || !cleanTitle) return [];
+
+  const key = `${cleanTitle.toLowerCase()}|${episode}|${movie ? 1 : 0}`;
+  const hit = animeCache.get(key);
+  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.streams;
+
+  const tryProvider = async (pid, timeout = 16000) => {
+    const args = ["streams", cleanTitle, String(episode || 1), pid];
+    if (movie) args.push("--movie");
+    const res = await runAnime(args, timeout);
+    if (!res?.ok || !Array.isArray(res.streams)) return [];
+    return res.streams
+      .filter((s) => s.url && /^https?:/i.test(s.url) && !/ok\.ru/i.test(s.url))
+      .map((s) => ({
+        url: String(s.url),
+        quality: s.quality || "HD",
+        type: s.type === "hls" ? "hls" : "mp4",
+        provider: "anicli",
+        headers: { ...(s.headers || {}), "User-Agent": UA },
+        subtitles: [],
+        language: "ar",
+        title: `ani-cli-arabic · ${pid}${s.label ? ` · ${s.label}` : ""}`,
+      }));
+  };
+
+  // Arabic-sub and Arabic-dub engines race; the rest are fallbacks.
+  const primary = await Promise.all(["anime3rb", "stardima"].map((pid) => tryProvider(pid, 16000)));
+  for (const streams of primary) {
+    if (streams.length) {
+      animeCache.set(key, { at: Date.now(), streams });
+      capMap(animeCache, 100);
+      return streams;
+    }
+  }
+  for (const pid of ["stardima_kids", "hianime", "anime_slayer"]) {
+    const streams = await tryProvider(pid, 16000);
+    if (streams.length) {
+      animeCache.set(key, { at: Date.now(), streams });
+      capMap(animeCache, 100);
+      return streams;
+    }
+  }
+
+  animeCache.set(key, { at: Date.now(), streams: [] });
+  capMap(animeCache, 100);
+  return [];
+}
+
+/* ---------------- EgyDead (Cloudflare-gated) ---------------- */
+const EGYDEAD_BASE = "https://tv11.egydead.live";
+const EGYDEAD_COOKIE_FILE = path.join(__dirname, "data", "egydead.cookie");
+const EGYDEAD_UA_FILE = path.join(__dirname, "data", "egydead.ua");
+const EGYDEAD_BRIDGE = path.join(__dirname, "tools", "egydead_bridge.py");
+let egydeadCache = new Map();
+
+function egydeadCookie() {
+  if (process.env.EGYDEAD_COOKIE) return process.env.EGYDEAD_COOKIE.trim();
+  try { return readFileSync(EGYDEAD_COOKIE_FILE, "utf8").trim(); } catch { return ""; }
+}
+
+function egydeadUA() {
+  if (process.env.EGYDEAD_UA) return process.env.EGYDEAD_UA.trim();
+  try {
+    const ua = readFileSync(EGYDEAD_UA_FILE, "utf8").trim();
+    if (ua) return ua;
+  } catch {}
+  return UA;
+}
+
+let egydeadRefresh = null;
+let egydeadRefreshAt = 0;
+
+/** Solve Cloudflare with a real Chrome (nodriver) and cache the cookie + UA. */
+function refreshEgydeadCookie(force = false) {
+  if (!force && egydeadCookie()) return Promise.resolve(true);
+  if (egydeadRefresh) return egydeadRefresh;
+  if (Date.now() - egydeadRefreshAt < 60_000) return Promise.resolve(!!egydeadCookie());
+  egydeadRefreshAt = Date.now();
+  const bin = process.platform === "win32"
+    ? path.join(__dirname, ".venv", "Scripts", "python.exe")
+    : path.join(__dirname, ".venv", "bin", "python");
+  const py = existsSync(bin) ? bin : "python3";
+  egydeadRefresh = new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(py, [path.join(__dirname, "tools", "egydead_cookie.py")], {
+        cwd: __dirname,
+        windowsHide: true,
+        stdio: "ignore",
+      });
+    } catch {
+      egydeadRefresh = null;
+      resolve(false);
+      return;
+    }
+    const done = (ok) => {
+      egydeadRefresh = null;
+      resolve(ok && !!egydeadCookie());
+    };
+    child.on("exit", (code) => done(code === 0));
+    child.on("error", () => done(false));
+  });
+  return egydeadRefresh;
+}
+
+async function egyFetch(url, opts = {}) {
+  const cookie = egydeadCookie();
+  if (!cookie) return null;
+  const headers = {
+    "User-Agent": egydeadUA(),
+    Cookie: cookie,
+    Accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+    ...(opts.headers || {}),
+  };
+  try {
+    const res = await fetch(url, { ...opts, headers, redirect: "follow", signal: AbortSignal.timeout(20000) });
+    if (res.status === 403 || res.status === 503) void refreshEgydeadCookie(true);
+    return res;
+  } catch {
+    return null;
+  }
+}
+
+function egyClean(html) {
+  return String(html || "").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
+}
+
+async function egySearch(title, type = "movie") {
+  const res = await egyFetch(`${EGYDEAD_BASE}/?s=${encodeURIComponent(title)}`);
+  if (!res || !res.ok) return "";
+  const html = await res.text();
+  const links = [];
+
+  // Search results are <li class="movieItem"><a href=… title="مشاهدة فيلم …"><h1 class="BottomTitle">…
+  const itemRe = /<li[^>]+class="[^"]*movieItem[^"]*"[^>]*>([\s\S]*?)<\/li>/gi;
+  let item;
+  while ((item = itemRe.exec(html)) !== null) {
+    const block = item[1];
+    const href = (block.match(/<a[^>]+href="(https:\/\/tv11\.egydead\.live\/[^"]+)"/i) || [])[1];
+    if (!href) continue;
+    const label = (block.match(/<a[^>]+title="([^"]+)"/i) || [])[1]
+      || (block.match(/<h1[^>]*class="[^"]*BottomTitle[^"]*"[^>]*>([\s\S]*?)<\/h1>/i) || [])[1]
+      || block;
+    links.push({ href, text: egyClean(label) });
+  }
+
+  if (!links.length) {
+    const re = /<a[^>]+href="(https:\/\/tv11\.egydead\.live\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+    let m;
+    while ((m = re.exec(html)) !== null) {
+      const href = m[1];
+      if (/\/(category|series-category|tag|author|page|dmca|contact)\//i.test(href)) continue;
+      links.push({ href, text: egyClean(m[2]) });
+    }
+  }
+  if (!links.length) return "";
+
+  const wanted = norm(title);
+  let best = null;
+  let bestScore = -1;
+  for (const l of links) {
+    if (type === "movie" && /\/(serie|season|episode)\//i.test(l.href)) continue;
+    if (type === "series" && /\/movie\//i.test(l.href)) continue;
+    const t = norm(l.text);
+    const slug = norm(l.href.split("/").filter(Boolean).pop() || "");
+    let score = 0;
+    if (t.includes(wanted) || slug.includes(wanted)) score = 60;
+    if (slug.startsWith(wanted)) score += 15;
+    if (type === "series" && /\/serie\//i.test(l.href)) score += 25;
+    if (/\b(1080|720|2160|web|bluray)\b/i.test(l.text) || /1080|720|2160/.test(slug)) score += 3;
+    if (score > bestScore) { bestScore = score; best = l; }
+  }
+  return best && bestScore > 0 ? best.href : "";
+}
+
+async function egyIframe(pageUrl, title) {
+  const page = await egyFetch(pageUrl);
+  if (!page || !page.ok) return "";
+  const html = await page.text();
+  const iframe = (html.match(/<iframe[^>]+src="(https?:\/\/[^"]+\/iframe\/[A-Za-z0-9]+)"/i) || [])[1];
+  if (iframe) return iframe;
+
+  if (!/<form[^>]+method=["']post["']/i.test(html)) return "";
+  const post = await egyFetch(pageUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded", Referer: pageUrl },
+    body: "View=1",
+  });
+  if (!post || !post.ok) return "";
+  const after = await post.text();
+  return (after.match(/<iframe[^>]+src="(https?:\/\/[^"]+\/iframe\/[A-Za-z0-9]+)"/i) || [])[1] || "";
+}
+
+async function egyMirrorStream(iframeUrl) {
+  const ua = egydeadUA();
+  const page = await fetch(iframeUrl, { headers: { "User-Agent": ua }, signal: AbortSignal.timeout(20000) }).catch(() => null);
+  if (!page || !page.ok) return [];
+  const html = await page.text();
+  const scripts = [...html.matchAll(/<script[^>]*type="application\/json"[^>]*>([\s\S]*?)<\/script>/g)];
+  if (!scripts.length) return [];
+  let pageData;
+  try { pageData = JSON.parse(scripts.pop()[1]); } catch { return []; }
+  const version = pageData.version || "";
+
+  const headers = {
+    "User-Agent": ua,
+    Accept: "text/html, application/xhtml+xml",
+    "X-Requested-With": "XMLHttpRequest",
+    "X-Inertia": "true",
+    "X-Inertia-Partial-Component": "files/mirror/video",
+    "X-Inertia-Partial-Data": "streams",
+  };
+  if (version) headers["X-Inertia-Version"] = version;
+
+  const api = await fetch(iframeUrl, { headers, signal: AbortSignal.timeout(20000) }).catch(() => null);
+  if (!api || !api.ok) return [];
+  const data = await api.json().catch(() => null);
+  const list = data?.props?.streams?.data || [];
+  if (!list.length) return [];
+
+  list.sort((a, b) => {
+    const h = (x) => Number(String(x.resolution || "").split("x")[1] || 0);
+    return h(b) - h(a);
+  });
+
+  const preferred = ["vidmoly", "streamwish", "doodstream", "voe", "mixdrop", "streamruby"];
+  for (const item of list) {
+    const height = Number(String(item.resolution || "").split("x")[1] || 0) || 720;
+    const mirrors = [...(item.mirrors || [])].sort(
+      (a, b) => (preferred.indexOf(a.driver) + 1 || 99) - (preferred.indexOf(b.driver) + 1 || 99),
+    );
+    for (const mirror of mirrors) {
+      let link = String(mirror.link || "");
+      if (link.startsWith("//")) link = `https:${link}`;
+      if (!/^https?:/i.test(link)) continue;
+      if (/streamruby|redirector\.cdnsync|tiktokcdn|ad-site/i.test(link)) continue;
+      if (/\.(mp4|m3u8)(\?|$)/i.test(link)) {
+        return [{ url: link, quality: String(height), type: /\.m3u8/i.test(link) ? "hls" : "mp4", provider: "egydead", headers: { Referer: iframeUrl, "User-Agent": ua }, subtitles: [], language: "ar" }];
+      }
+      const res = await fetch(link, { headers: { "User-Agent": ua, Referer: iframeUrl }, signal: AbortSignal.timeout(15000) }).catch(() => null);
+      if (!res || !res.ok) continue;
+      const text = await res.text();
+      const master = text.match(/https?:\/\/[^"'\\\s]+master\.m3u8[^"'\\\s]*/i)?.[0];
+      if (master && !/tiktokcdn|ad-site|cdnsync/i.test(master)) {
+        return [{ url: master, quality: String(height), type: "hls", provider: "egydead", headers: { Referer: link, "User-Agent": ua }, subtitles: [], language: "ar" }];
+      }
+    }
+  }
+  return [];
+}
+
+function killTree(pid) {
+  if (!pid) return;
+  if (process.platform === "win32") {
+    try { spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }); } catch {}
+  } else {
+    try { process.kill(pid, "SIGKILL"); } catch {}
+  }
+}
+
+const EGYDEAD_HTTP = path.join(__dirname, "tools", "egydead_http.py");
+
+function runJsonScript(script, payload, timeout) {
+  if (!CENIMA_PY || !existsSync(script)) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let out = "";
+    let done = false;
+    const child = spawn(CENIMA_PY, [script, JSON.stringify(payload)], { cwd: __dirname, windowsHide: true });
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      killTree(child.pid);
+      finish(null);
+    }, timeout);
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", () => {});
+    child.on("error", () => finish(null));
+    child.on("close", () => {
+      try {
+        const line = out.trim().split(/\r?\n/).filter(Boolean).pop() || "";
+        finish(line.startsWith("{") ? JSON.parse(line) : null);
+      } catch {
+        finish(null);
+      }
+    });
+  });
+}
+
+function runEgydeadHttp(payload, timeout = 8000) {
+  return runJsonScript(EGYDEAD_HTTP, payload, timeout);
+}
+
+function runEgydeadBridge(payload, timeout = 35000) {
+  return runJsonScript(EGYDEAD_BRIDGE, payload, timeout);
+}
+
+const egydeadMiss = new Map();
+
+function mapEgydeadStreams(list, fallbackReferer = "") {
+  return (list || [])
+    .filter((s) => s.url && /^https?:/i.test(s.url) && !/streamruby|cdnsync|tiktokcdn|ad-site/i.test(s.url))
+    .map((s) => ({
+      url: String(s.url),
+      quality: String(s.quality || "1080"),
+      type: s.type === "hls" ? "hls" : "mp4",
+      provider: "egydead",
+      headers: { Referer: s.referer || fallbackReferer || EGYDEAD_BASE + "/", "User-Agent": egydeadUA() },
+      subtitles: [],
+      language: "ar",
+      title: `Arabic · ${s.label || "HLS"}`,
+    }));
+}
+
+async function egydeadStreams({ title, type, season, episode }) {
+  title = String(title || "").replace(/\0/g, "").trim();
+  if (!title) return [];
+  const key = `${String(title).toLowerCase()}|${type}|${season || 0}|${episode || 0}`;
+  const hit = egydeadCache.get(key);
+  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.streams;
+  const miss = egydeadMiss.get(key);
+  if (miss && Date.now() - miss < 90_000) return [];
+
+  // Fast path: curl_cffi + the saved clearance can read the CDN1 player in ~2–4 s.
+  const fast = await runEgydeadHttp({ title, type, season, episode }, 8000);
+  if (fast?.ok && Array.isArray(fast.streams) && fast.streams.length) {
+    const streams = mapEgydeadStreams(fast.streams);
+    if (streams.length) {
+      egydeadCache.set(key, { at: Date.now(), streams });
+      capMap(egydeadCache, 100);
+      return streams;
+    }
+  }
+
+  // Preferred path: a real Chrome drives EgyDead + the obfuscated hosters.
+  const bridged = await runEgydeadBridge({ title, type, season, episode }, 35000);
+  if (bridged?.ok && Array.isArray(bridged.streams) && bridged.streams.length) {
+    const streams = mapEgydeadStreams(bridged.streams);
+    if (streams.length) {
+      egydeadCache.set(key, { at: Date.now(), streams });
+      capMap(egydeadCache, 100);
+      return streams;
+    }
+  }
+  egydeadMiss.set(key, Date.now());
+  if (bridged !== null) return [];
+
+  // Fallback: plain HTTP path (works for CDN1 iframe pages when a cookie is saved).
+  if (!egydeadCookie()) await refreshEgydeadCookie();
+  if (!egydeadCookie()) return [];
+
+  try {
+    const pageUrl = await egySearch(title);
+    if (!pageUrl) return [];
+    const iframe = await egyIframe(pageUrl, title);
+    if (!iframe) return [];
+    const streams = await egyMirrorStream(iframe);
+    egydeadCache.set(key, { at: Date.now(), streams });
+    return streams;
+  } catch {
+    return [];
+  }
+}
+
+async function runProviders({ id, type, season, episode, title, anime, onBatch, budgetMs = 15000 }) {
+  const startedAt = Date.now();
+  const isAnime = !!anime || type === "anime";
+  const kind = isAnime ? "anime" : type === "movie" ? "movie" : "series";
+  const prefix = (/^([a-z0-9][a-z0-9-]*)_/i.exec(String(id)) || [])[1]?.toLowerCase() || "";
+  // Catalog rows for disabled providers stay searchable. Their ids run the
+  // title-based generic providers (Akwam/VixSrc/CimaCloud/EgyDead) instead of a
+  // native scraper that no longer works.
+  const DEAD_NATIVE = DEAD_PROVIDER_PREFIXES;
+  const deadNative = Boolean(prefix && DEAD_NATIVE.has(prefix));
+  const NATIVE_ONLY = new Set(["3isk", "aia2tv", "alooy", "qdrama", "shahidwbas", "ako", "krtoon"]);
+
+  const all = (PROVIDERS[kind] || PROVIDERS.movie).filter(
+    (p) => !NATIVE_ONLY.has(p) || p === prefix,
+  );
+  const healthy = all.filter(providerReady);
+  const base = healthy.length ? healthy : all; // never leave the user with zero providers
+
+  // Provider-native ids ("myseed_…", "shahidwbas_…") go straight to their own source.
+  const native = prefix && base.includes(prefix) ? prefix : "";
+  let order = native ? [native, ...base.filter((p) => p !== native)] : base;
+
+  // Anime: ani-cli-arabic's providers (Anime Slayer / Stardima) first, for real direct files.
+  let animeTitle = "";
+  if (isAnime) {
+    animeTitle = String(title || "").trim();
+    if (!animeTitle) animeTitle = await titleFromTMDB(id, "series", "en-US").catch(() => "");
+    if (animeTitle) order = ["anicli", ...order.filter((p) => p !== "anicli")];
+  }
+
+  // EgyDead (Cloudflare-gated): solved automatically at startup.
+  // It runs in the second batch for movies and series: Akwam answers first, then
+  // EgyDead races the other mirrors with a real browser behind it.
+  let egyTitle = "";
+  if (!isAnime) {
+    egyTitle = String(title || "").trim();
+    if (!egyTitle) egyTitle = await titleFromTMDB(id, type, "en-US").catch(() => "");
+    if (egyTitle) {
+      const rest = order.filter((p) => !["egydead", "flixmomo", "akwam", "cimacloud"].includes(p));
+      // Fast, reliable first batch: VixSrc (<0.5 s) + Akwam (~4 s, 1080p MP4).
+      // CimaCloud races EgyDead/Aflaam in the second batch.
+      order = ["flixmomo", "akwam", "cimacloud", "egydead", ...rest].filter(Boolean);
+      if (native) order = [native, ...order.filter((p) => p !== native)];
+    }
+  }
+  // Dead provider ids: try title-based Arabic/DL sources only, with a short budget.
+  if (deadNative && !isAnime) order = ["akwam", "egydead"];
+
+  const mediaType = kind === "movie" ? "movie" : "tv";
+
+  const out = [];
+  const seen = new Set();
+  const uniqueCount = () => new Set(out.map((s) => `${s.provider}|${s.quality}|${s.type}`)).size;
+  // Under heavy parallel load, shorten each resolve so queued requests still get
+  // a fast answer instead of all waiting for the 28 s budget.
+  const resolveLoad = (typeof busyCounts !== "undefined" && busyCounts.get("resolve")) || 1;
+  const tightLoad = resolveLoad > 6;
+  const baseBudget = deadNative ? (isAnime ? 20000 : 8000)
+    : isAnime ? Math.max(budgetMs, 45000)
+    : native ? (prefix === "ako" ? 26000 : 15000)
+    : Math.max(budgetMs, 28000);
+  const budget = Date.now() + (tightLoad ? Math.min(baseBudget, native || deadNative ? 9000 : 14000) : baseBudget);
+
+  let batchesRun = 0;
+  for (let i = 0; i < order.length; ) {
+    if (Date.now() > budget) break;
+    // First batch: native + VixSrc + Akwam run together for normal titles so the
+    // player starts in <0.5 s and still gets Akwam's 1080p files. Native ids run
+    // their own scraper first, alone.
+    const firstSize = i === 0 ? (native ? 1 : isAnime ? 1 : 2) : 3;
+    let batch = i === 0 ? order.slice(0, firstSize) : order.slice(i, i + 3);
+    // EgyDead is a late fallback: once a playable stream exists, don't make the
+    // user wait for its Chrome-based provider.
+    if (out.length > 0) batch = batch.filter((p) => p !== "egydead");
+    if (!batch.length) break;
+    let priorityCap = 8000;
+    if (batch.length === 1) {
+      if (batch[0] === "anicli") priorityCap = 25000;
+      else if (batch[0] === "egydead") priorityCap = 16000;
+      else if (batch[0] === "ako") priorityCap = 24000;
+      else if (prefix && batch[0] === prefix) priorityCap = 12000; // native scraper
+      else if (batch[0] === "akwam") priorityCap = 9000;
+    }
+    let batchCap = 8000;
+    if (batch.length > 1) {
+      if (batch.includes("akwam") && batch.includes("flixmomo")) batchCap = 12000;
+      else if (batch.includes("egydead")) batchCap = out.length ? 16000 : 40000;
+    }
+    const cap = Math.min(
+      batch.length === 1 ? priorityCap : batchCap,
+      Math.max(1200, budget - Date.now()),
+    );
+    const settleMs = batch.includes("egydead") ? 8000 : batch.includes("akwam") ? 9000 : 5000;
+    i += i === 0 ? firstSize : 3;
+    batchesRun += 1;
+
+    // Finish the batch as soon as we have enough streams (or the batch cap hits),
+    // so a slow provider never holds the response hostage.
+    await new Promise((resolve) => {
+      let pending = batch.length;
+      let done = false;
+      let settleTimer = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(settleTimer);
+        resolve();
+      };
+      const armSettle = () => {
+        if (settleTimer || done) return;
+        settleTimer = setTimeout(finish, settleMs);
+      };
+
+      batch.forEach((pid) => {
+        const t0 = Date.now();
+
+        let work;
+        if (pid === "anicli") {
+          work = withTimeout(animeStreams({ title: animeTitle, episode: episode ?? 1, movie: kind === "movie" }), cap);
+        } else if (pid === "egydead") {
+          work = withTimeout(egydeadStreams({ title: egyTitle, type: kind, season, episode }), cap);
+        } else {
+          const mod = loadProvider(pid);
+          if (!mod || typeof mod.getStreams !== "function") {
+            pending--;
+            if (!pending) finish();
+            return;
+          }
+          // Episode-level ids already point at one episode; a season/episode
+          // argument makes the scraper look for something else and fail.
+          const episodeLevelId = /watch\.php|[?&]vid=/i.test(String(id)) || prefix === "qdrama";
+          const sArg = episodeLevelId ? null : season ?? null;
+          const eArg = episodeLevelId ? null : episode ?? null;
+          work = withTimeout(mod.getStreams(id, mediaType, sArg, eArg), cap)
+            .then((streams) => (streams || [])
+              .map((s) => cleanStream(s, pid))
+              .filter(Boolean)
+              .filter((s) => episodeMatchesStream(s, season, episode, id))
+              .filter((s) => !sequelMismatchStream(s, title)));
+        }
+
+        work
+          .then((list) => {
+            const ms = Date.now() - t0;
+            if (list.length) providerOk(pid, ms);
+
+            const fresh = [];
+            for (const s of list) {
+              if (seen.has(s.url)) continue;
+              seen.add(s.url);
+              out.push(s);
+              fresh.push(s);
+            }
+            if (fresh.length && onBatch) onBatch(fresh, out);
+            if (fresh.length) armSettle();
+            if (uniqueCount() >= 3) finish();
+            if (pid === "egydead" && out.length) finish();
+          })
+          .catch(() => {
+            providerFail(pid);
+            if (pid === "egydead" && out.length) finish();
+          })
+          .finally(() => {
+            pending--;
+            if (!pending) finish();
+          });
+      });
+
+      if (!pending) finish();
+      setTimeout(finish, cap + 400);
+    });
+
+    if (isAnime && out.length >= 1) break;
+    if (uniqueCount() >= 3) break;
+    if (native && out.length > 0) break;
+    if (out.length >= 1 && batchesRun >= 2) break;
+  }
+
+  if (!out.length && Date.now() - startedAt < 20000) {
+    try {
+      const extra = await withTimeout(cenimaStreams({ id, type, season, episode }), 7000);
+      const fresh = [];
+      for (const s of extra) {
+        if (seen.has(s.url)) continue;
+        seen.add(s.url);
+        out.push(s);
+        fresh.push(s);
+      }
+      if (fresh.length && onBatch) onBatch(fresh, out);
+    } catch {}
+  }
+
+  return { out, order };
+}
+
+const streamCache = new Map();
+const inflightStreams = new Map();
+const negativeStreams = new Map();
+const STREAM_TTL = 6 * 60 * 1000;
+const NEGATIVE_TTL = 45 * 1000;
+const streamKey = ({ id, type, season, episode, anime, title }) => {
+  const prefix = (/^([a-z0-9][a-z0-9-]*)_/i.exec(String(id || "")) || [])[1]?.toLowerCase() || "";
+  // Title matters only for dead-provider fallback, where the same id is resolved
+  // by searching a different title.
+  const titleKeyPart = DEAD_PROVIDER_PREFIXES.has(prefix) ? `:${norm(title || "").slice(0, 80)}` : "";
+  return `${type}:${anime ? 1 : 0}:${id}:${type === "movie" ? 0 : season || 0}:${type === "movie" ? 0 : episode || 0}${titleKeyPart}`;
+};
+
+function streamCacheGet(args) {
+  const hit = streamCache.get(streamKey(args));
+  if (hit && Date.now() - hit.at < STREAM_TTL) return hit.streams;
+  return null;
+}
+
+function streamCacheSet(args, streams) {
+  if (!streams?.length) {
+    negativeStreams.set(streamKey(args), Date.now());
+    return;
+  }
+  negativeStreams.delete(streamKey(args));
+  streamCache.set(streamKey(args), { at: Date.now(), streams: streams.slice(0, 30) });
+  if (streamCache.size > 200) streamCache.delete(streamCache.keys().next().value);
+}
+
+function streamIsNegative(args) {
+  const key = streamKey(args);
+  const at = negativeStreams.get(key);
+  if (!at) return false;
+  if (Date.now() - at < NEGATIVE_TTL) return true;
+  negativeStreams.delete(key);
+  return false;
+}
+
+async function resolveStreams(args) {
+  const key = streamKey(args);
+  const hit = streamCacheGet(args);
+  if (hit) return { streams: hit, tried: 0, cached: true };
+  if (streamIsNegative(args)) return { streams: [], tried: 0, cached: true, empty: true };
+
+  if (inflightStreams.has(key)) return inflightStreams.get(key);
+
+  const job = (async () => {
+    const { out, order } = await runProviders(args);
+    out.sort((a, b) => (parseInt(b.quality, 10) || 0) - (parseInt(a.quality, 10) || 0) || providerRank(a.provider) - providerRank(b.provider));
+    const streams = out.slice(0, 30);
+    streamCacheSet(args, streams);
+    return { streams, tried: order.length };
+  })().finally(() => inflightStreams.delete(key));
+
+  inflightStreams.set(key, job);
+  return job;
+}
+
+function buildEmbeds(id, type, season, episode) {
+  if (!/^tt\d+$/i.test(String(id))) return [];
+  const movie = type === "movie";
+  const s = season || 1;
+  const e = episode || 1;
+  return [
+    ["VidSrc", movie ? `https://vidsrc.to/embed/movie/${id}` : `https://vidsrc.to/embed/tv/${id}/${s}/${e}`],
+    ["VidLink", movie ? `https://vidlink.pro/movie/${id}` : `https://vidlink.pro/tv/${id}/${s}/${e}`],
+    ["VidSrc XYZ", movie ? `https://vidsrc.xyz/embed/movie?imdb=${id}` : `https://vidsrc.xyz/embed/tv?imdb=${id}&season=${s}&episode=${e}`],
+    ["2Embed", movie ? `https://www.2embed.cc/embed/${id}` : `https://www.2embed.cc/embedtv/${id}&s=${s}&e=${e}`],
+    ["EmbedSU", movie ? `https://embed.su/embed/movie/${id}` : `https://embed.su/embed/tv/${id}/${s}/${e}`],
+    ["VidSync", movie ? `https://vidsync.live/embed/movie/${id}` : `https://vidsync.live/embed/tv/${id}/${s}/${e}`],
+    ["CineSrc", movie ? `https://cinesrc.st/embed/movie/${id}` : `https://cinesrc.st/embed/tv/${id}/${s}/${e}`],
+    ["LordFlix", movie ? `https://lordflix.org/embed/movie/${id}` : `https://lordflix.org/embed/tv/${id}/${s}/${e}`],
+    ["MultiEmbed", movie ? `https://multiembed.mov/?video_id=${id}&tmdb=0` : `https://multiembed.mov/?video_id=${id}&tmdb=0&s=${s}&e=${e}`],
+    ["VidSrcPM", movie ? `https://vidsrc.pm/embed/movie/${id}` : `https://vidsrc.pm/embed/tv/${id}/${s}/${e}`],
+    ["VidBinge", movie ? `https://vidbinge.dev/embed/movie/${id}` : `https://vidbinge.dev/embed/tv/${id}/${s}/${e}`],
+    ["MoviesAPI", movie ? `https://moviesapi.club/movie/${id}` : `https://moviesapi.club/tv/${id}-${s}-${e}`],
+  ].map(([name, url]) => ({ name, url }));
+}
+
+/* ------------------------------------------------------------------ */
+/* Subtitles                                                           */
+/* ------------------------------------------------------------------ */
+
+const subsCache = new Map();
+const YIFY_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const yifySrtCache = new Map();
+const yifyTrackStore = new Map();
+
+function unzipFirstText(buf) {
+  const eocd = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (eocd < 0) return null;
+  const count = buf.readUInt16LE(eocd + 10);
+  let off = buf.readUInt32LE(eocd + 16);
+  for (let i = 0; i < count; i++) {
+    if (buf.readUInt32LE(off) !== 0x02014b50) return null;
+    const method = buf.readUInt16LE(off + 10);
+    const compSize = buf.readUInt32LE(off + 20);
+    const nameLen = buf.readUInt16LE(off + 28);
+    const extraLen = buf.readUInt16LE(off + 30);
+    const commentLen = buf.readUInt16LE(off + 32);
+    const localOff = buf.readUInt32LE(off + 42);
+    const name = buf.slice(off + 46, off + 46 + nameLen).toString("utf8");
+    off += 46 + nameLen + extraLen + commentLen;
+    if (!/\.(srt|vtt)$/i.test(name)) continue;
+    if (buf.readUInt32LE(localOff) !== 0x04034b50) continue;
+    const lName = buf.readUInt16LE(localOff + 26);
+    const lExtra = buf.readUInt16LE(localOff + 28);
+    const start = localOff + 30 + lName + lExtra;
+    const data = buf.slice(start, start + compSize);
+    try {
+      return method === 0 ? data.toString("utf8") : zlib.inflateRawSync(data).toString("utf8");
+    } catch { return null; }
+  }
+  return null;
+}
+
+async function yifyArabicSrt(imdb) {
+  const key = String(imdb || "");
+  if (!/^tt\d+$/i.test(key)) return null;
+  const hit = yifySrtCache.get(key);
+  if (hit && Date.now() - hit.at < 6 * 3600 * 1000) return hit.srt;
+  try {
+    const page = await fetch(`https://yifysubtitles.ch/movie-imdb/${key}`, {
+      headers: { "User-Agent": YIFY_UA, Accept: "text/html" },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!page.ok) return null;
+    const html = await page.text();
+    const link = html.match(/href="([^"]*\/subtitles\/[^"]*arabic[^"]*)"/i)?.[1];
+    if (!link) return null;
+    const detail = await fetch(`https://yifysubtitles.ch${link}`, {
+      headers: { "User-Agent": YIFY_UA, Referer: "https://yifysubtitles.ch/" },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!detail.ok) return null;
+    const detailHtml = await detail.text();
+    const zipPath = detailHtml.match(/href="([^"]*\.zip)"/i)?.[1];
+    if (!zipPath) return null;
+    const zip = await fetch(zipPath.startsWith("http") ? zipPath : `https://yifysubtitles.ch${zipPath}`, {
+      headers: { "User-Agent": YIFY_UA, Referer: "https://yifysubtitles.ch/" },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!zip.ok) return null;
+    const srt = unzipFirstText(Buffer.from(await zip.arrayBuffer()));
+    if (!srt || !srt.includes("-->")) return null;
+    yifySrtCache.set(key, { at: Date.now(), srt });
+    capMap(yifySrtCache, 200);
+    return srt;
+  } catch {
+    return null;
+  }
+}
+
+
+async function opensubsV3Search(imdb, type, season, episode) {
+  if (!/^tt\d+$/i.test(String(imdb || ""))) return [];
+  const path = type === "series"
+    ? `series/${imdb}:${season || 1}:${episode || 1}`
+    : `movie/${imdb}`;
+  try {
+    const res = await fetch(`https://opensubtitles-v3.strem.io/subtitles/${path}.json`, {
+      headers: { "User-Agent": "ABYSS v2" },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return (data?.subtitles || [])
+      .filter((s) => /^(ara|ar)$/i.test(String(s.lang || "")))
+      .slice(0, 3)
+      .map((s) => ({
+        url: String(s.url || ""),
+        lang: "ar",
+        label: s.title ? `OpenSubtitles — ${s.title}`.slice(0, 70) : "OpenSubtitles — Arabic",
+        source: "opensubtitles-v3",
+        format: "srt",
+      }))
+      .filter((s) => /^https?:/i.test(s.url));
+  } catch {
+    return [];
+  }
+}
+
+async function opensubsSearch(imdb, lang) {
+  if (!OPENSUBS_KEY || !imdb) return [];
+  try {
+    const res = await fetch(
+      `https://api.opensubtitles.com/api/v1/subtitles?imdb_id=${String(imdb).replace(/^tt/, "")}&languages=${encodeURIComponent(lang)}`,
+      { headers: { "Api-Key": OPENSUBS_KEY, "User-Agent": "ABYSS v2" } },
+    );
+    if (!res.ok) return [];
+    const data = await res.json();
+    const files = [];
+    for (const item of (data?.data || []).slice(0, 4)) {
+      const f = item?.attributes?.files?.[0];
+      if (f?.file_id) files.push(f);
+    }
+    const out = [];
+    for (const f of files.slice(0, 2)) {
+      const dl = await fetch("https://api.opensubtitles.com/api/v1/download", {
+        method: "POST",
+        headers: { "Api-Key": OPENSUBS_KEY, "Content-Type": "application/json", "User-Agent": "ABYSS v2" },
+        body: JSON.stringify({ file_id: f.file_id }),
+      });
+      if (!dl.ok) continue;
+      const j = await dl.json();
+      if (j?.link) out.push({ url: j.link, lang, label: j.file_name || "Arabic", source: "opensubtitles", format: "srt" });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/* ---------------- MovieBox Arabic subtitles (keyless) ---------------- */
+/*
+ * The visitor API is signed with HMAC-MD5; a guest token unlocks search and
+ * external captions. Streams from play-info are a decoy ("update your app"
+ * trailer), but get-ext-captions returns real Arabic SRTs (often Windows-1256).
+ */
+const MB_BASE = "https://api.inmoviebox.com/wefeed-mobile-bff";
+const MB_KEY = process.env.MOVIEBOX_PRIMARY_KEY || "76iRl07s0xSN9jqmEWAt79EBJZulIQIsV64FZr2O";
+const MB_UA = "com.community.mbox.in/50020042 (Linux; Android 16; sdk_gphone64_x86_64; Cronet/133.0.6876.3)";
+const mbState = { token: null, at: 0, device: crypto.randomBytes(16).toString("hex") };
+
+function mbSign(url, method = "GET", body = "") {
+  const timestamp = Date.now();
+  const u = new URL(url);
+  const params = [];
+  u.searchParams.forEach((v, k) => params.push([decodeURIComponent(k), decodeURIComponent(v)]));
+  params.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const qs = params.map(([k, v]) => `${k}=${v}`).join("&");
+  const canonicalUrl = qs ? `${u.pathname}?${qs}` : u.pathname;
+  let bodyHash = "";
+  let bodyLength = "";
+  if (body) {
+    bodyLength = String(Buffer.byteLength(body, "utf8"));
+    bodyHash = crypto.createHash("md5").update(body, "utf8").digest("hex");
+  }
+  const canonical = [method.toUpperCase(), "application/json", "application/json; charset=utf-8", bodyLength, String(timestamp), bodyHash, canonicalUrl].join("\n");
+  const sig = crypto.createHmac("md5", Buffer.from(MB_KEY, "base64")).update(canonical, "utf8").digest("base64");
+  const rev = String(timestamp).split("").reverse().join("");
+  return {
+    "x-tr-signature": `${timestamp}|2|${sig}`,
+    "x-client-token": `${timestamp},${crypto.createHash("md5").update(rev, "utf8").digest("hex")}`,
+  };
+}
+
+async function mbRequest(url, { method = "GET", body = "", token = null } = {}) {
+  const headers = {
+    "User-Agent": MB_UA,
+    Accept: "application/json",
+    "Content-Type": "application/json; charset=utf-8",
+    "x-client-info": JSON.stringify({ package_name: "com.community.mbox.in", device_id: mbState.device }),
+    "x-client-status": "0",
+    ...mbSign(url, method, body),
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(url, {
+    method,
+    headers,
+    body: method === "POST" ? body : undefined,
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!res.ok) {
+    if (res.status === 441) { mbState.token = null; mbState.at = 0; }
+    return null;
+  }
+  return res.json();
+}
+
+async function mbVisitorToken() {
+  if (mbState.token && Date.now() - mbState.at < 12 * 3600 * 1000) return mbState.token;
+  const url = `${MB_BASE}/user-api/visitor-login`;
+  const data = await mbRequest(url, { method: "POST", body: "{}" }).catch(() => null);
+  const token = data?.data?.token || null;
+  if (token) {
+    mbState.token = token;
+    mbState.at = Date.now();
+  }
+  return token;
+}
+
+function mbPickSubject(subjects, { title, original, year, type }) {
+  const wantType = type === "series" ? 2 : 1;
+  const norm = (s) => String(s || "").toLowerCase().replace(/\[[^\]]*\]/g, " ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const wanted = [norm(title), norm(original)].filter(Boolean);
+  let best = null;
+  let bestScore = -1;
+  for (const s of subjects) {
+    if (Number(s.subjectType) !== wantType) continue;
+    const label = norm(s.title);
+    let score = 0;
+    for (const w of wanted) {
+      if (!w) continue;
+      if (label === w) score = Math.max(score, 100);
+      else if (label.includes(w) || w.includes(label)) score = Math.max(score, 60);
+    }
+    const y = Number(String(s.releaseDate || "").slice(0, 4));
+    if (year && y) score += Math.max(0, 20 - Math.abs(y - Number(year)) * 4);
+    if (score > bestScore) { bestScore = score; best = s; }
+  }
+  return best;
+}
+
+async function movieboxCaptions({ title, original, year, type, season, episode }) {
+  try {
+    const token = await mbVisitorToken();
+    if (!token || !title) return [];
+
+    const searchUrl = `${MB_BASE}/subject-api/search/v2`;
+    let subjects = [];
+    const queries = [...new Set([original, title].filter(Boolean))];
+    for (const q of queries) {
+      const body = JSON.stringify({ page: 1, perPage: 10, keyword: q });
+      const data = await mbRequest(searchUrl, { method: "POST", body, token }).catch(() => null);
+      subjects.push(...((data?.data?.results || []).flatMap((r) => r.subjects || [])));
+      if (subjects.length >= 15) break;
+    }
+    const subject = mbPickSubject(subjects, { title, original, year, type });
+    if (!subject) return [];
+
+    const sid = subject.subjectId;
+    const s = Number(season) || 1;
+    const e = Number(episode) || 1;
+    const isMovie = type !== "series";
+    const resUrl = `${MB_BASE}/subject-api/resource/v2?subjectId=${sid}&se=${isMovie ? 0 : s}&ep=${isMovie ? 0 : s * 100 + e}&isVip=true`;
+    const res = await mbRequest(resUrl, { token }).catch(() => null);
+    const list = res?.data?.list || [];
+    const resource = list.find((x) => Number(x.episode) === (isMovie ? 0 : s * 100 + e)) || list[0];
+    if (!resource?.resourceId) return [];
+
+    const capUrl = `${MB_BASE}/subject-api/get-ext-captions?resourceId=${encodeURIComponent(resource.resourceId)}&subjectId=${encodeURIComponent(sid)}&episode=${isMovie ? 0 : s * 100 + e}`;
+    const caps = await mbRequest(capUrl, { token }).catch(() => null);
+    const tracks = caps?.data?.extCaptions || [];
+    return tracks
+      .filter((c) => c?.url && /^ar/i.test(String(c.lan || "")))
+      .slice(0, 3)
+      .map((c) => ({
+        url: String(c.url),
+        lang: "ar",
+        label: c.lanName || "Arabic",
+        source: "moviebox",
+        format: "srt",
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function tmdbTitleMeta(id, type) {
+  const media = type === "movie" ? "movie" : "tv";
+  let tmdbId = /^\d+$/.test(String(id)) ? String(id) : "";
+  if (!tmdbId && /^tt\d+$/i.test(String(id))) {
+    const found = await fetchJson(`${TMDB}/find/${id}?api_key=${TMDB_KEY}&external_source=imdb_id`, { ttl: META_TTL });
+    const pick = media === "movie" ? found?.movie_results?.[0] : found?.tv_results?.[0];
+    tmdbId = pick?.id ? String(pick.id) : "";
+  }
+  if (!tmdbId) return null;
+  const d = await fetchJson(`${TMDB}/${media}/${tmdbId}?api_key=${TMDB_KEY}&language=${TMDB_LANG}`, { ttl: META_TTL });
+  if (!d) return null;
+  return {
+    title: d.title || d.name || "",
+    original: d.original_title || d.original_name || "",
+    year: String(d.release_date || d.first_air_date || "").slice(0, 4),
+  };
+}
+
+const subsInflight = new Map();
+
+async function searchSubtitles({ id, type, season, episode, lang = "ar" }) {
+  const key = `${id}|${type}|${season || 0}|${episode || 0}|${lang}`;
+  const hit = subsCache.get(key);
+  if (hit) {
+    const ttl = hit.data?.length ? 30 * 60 * 1000 : 5 * 60 * 1000;
+    if (Date.now() - hit.at < ttl) return hit.data;
+  }
+  if (subsInflight.has(key)) return subsInflight.get(key);
+
+  const job = (async () => {
+    const out = [];
+    const imdb = await imdbFromTmdb(id, type);
+    const numeric = imdb || (/^\d+$/.test(String(id)) ? String(id) : "");
+
+    if (WYZIE_KEY && numeric) {
+      const qs = new URLSearchParams({ id: numeric, language: lang, key: WYZIE_KEY });
+      if (season) qs.set("season", String(season));
+      if (episode) qs.set("episode", String(episode));
+      const data = await fetchJson(`https://sub.wyzie.io/search?${qs}`, { ttl: 10 * 60 * 1000 });
+      const arr = Array.isArray(data) ? data : Array.isArray(data?.data) ? data.data : [];
+      for (const s of arr) {
+        if (!s?.url) continue;
+        out.push({
+          url: String(s.url),
+          lang: s.language || lang,
+          label: s.display || s.language || "Arabic",
+          source: s.source || "wyzie",
+          format: s.format || "",
+        });
+      }
+    }
+
+    if (!out.length) out.push(...(await opensubsSearch(imdb, lang)));
+
+    // Keyless OpenSubtitles v3 Stremio addon: Arabic SRT for movies and episodes.
+    if (!out.length && lang === "ar" && imdb) {
+      out.push(...(await opensubsV3Search(imdb, type, season, episode)));
+    }
+
+    // YIFY has keyless Arabic movie subtitles (zip → SRT).
+    if (!out.length && type !== "series" && lang === "ar" && imdb) {
+      const srt = await yifyArabicSrt(imdb).catch(() => null);
+      if (srt) {
+        const token = crypto.randomUUID();
+        yifyTrackStore.set(token, { at: Date.now(), srt });
+        capMap(yifyTrackStore, 300);
+        out.push({
+          url: `/api/subs/yify?t=${token}`,
+          lang: "ar",
+          label: "YIFY — Arabic",
+          source: "yify",
+          format: "srt",
+        });
+      }
+    }
+
+    if (!out.length) {
+      const meta = await tmdbTitleMeta(id, type).catch(() => null);
+      if (meta) {
+        const caps = await movieboxCaptions({ ...meta, type, season, episode }).catch(() => []);
+        out.push(...caps);
+      }
+    }
+
+    subsCache.set(key, { at: Date.now(), data: out });
+    capMap(subsCache, 300);
+    return out;
+  })().finally(() => subsInflight.delete(key));
+
+  subsInflight.set(key, job);
+  return job;
+}
+
+/* ------------------------------------------------------------------ */
+/* Watch parties (SSE)                                                 */
+/* ------------------------------------------------------------------ */
+
+const parties = new Map();
+const PARTY_TTL = 6 * 60 * 60 * 1000;
+
+function newCode() {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let s = "";
+  for (let i = 0; i < 6; i++) s += alphabet[crypto.randomInt(alphabet.length)];
+  return parties.has(s) ? newCode() : s;
+}
+
+function partySend(party, event, data) {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const res of party.clients) {
+    try { res.write(payload); } catch { party.clients.delete(res); }
+  }
+}
+
+function partySnapshot(party) {
+  return {
+    code: party.code,
+    title: party.title,
+    itemId: party.itemId,
+    type: party.type,
+    season: party.season,
+    episode: party.episode,
+    state: party.state,
+    source: party.source,
+    control: party.control,
+    hostCid: party.hostCid,
+    members: party.members.size,
+  };
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [code, p] of parties) {
+    if (now - p.createdAt > PARTY_TTL) {
+      partySend(p, "closed", { reason: "expired" });
+      for (const res of p.clients) { try { res.end(); } catch {} }
+      parties.delete(code);
+    } else {
+      for (const res of p.clients) { try { res.write(": ping\n\n"); } catch {} }
+    }
+  }
+}, 25000).unref?.();
+
+/* ------------------------------------------------------------------ */
+/* Static + proxy                                                      */
+/* ------------------------------------------------------------------ */
+
+const MIME = {
+  ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8", ".json": "application/json; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8", ".xml": "application/xml; charset=utf-8",
+  ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg",
+  ".webp": "image/webp", ".woff2": "font/woff2", ".ico": "image/x-icon",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+};
+
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16 });
+
+const COMPRESSIBLE = /json|text|javascript|css|svg/i;
+const encodedCache = new Map();
+const HAS_ZSTD = typeof zlib.zstdCompressSync === "function";
+
+function negotiate(acceptEncoding = "") {
+  const ae = String(acceptEncoding).toLowerCase();
+  if (ae.includes("br")) return "br";
+  if (HAS_ZSTD && ae.includes("zstd")) return "zstd";
+  if (ae.includes("gzip") || ae.includes("deflate")) return "gzip";
+  return "";
+}
+
+function encodeBody(buf, enc) {
+  if (!enc || buf.length < 1024) return buf;
+  const key = crypto.createHash("sha1").update(buf).digest("hex") + ":" + enc;
+  const hit = encodedCache.get(key);
+  if (hit) return hit;
+  const out =
+    enc === "br"
+      ? zlib.brotliCompressSync(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
+      : enc === "zstd"
+        ? zlib.zstdCompressSync(buf)
+        : zlib.gzipSync(buf, { level: 6 });
+  if (encodedCache.size > 300) encodedCache.clear();
+  encodedCache.set(key, out);
+  return out;
+}
+
+function send(res, req, status, body, type, cache = "no-store") {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body));
+  const etag = `"${crypto.createHash("sha1").update(buf).digest("base64url").slice(0, 16)}"`;
+  const headers = {
+    "Content-Type": type,
+    "Cache-Control": cache,
+    ETag: etag,
+    Vary: "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Permissions-Policy": "geolocation=(), microphone=(self)",
+    "X-Frame-Options": "SAMEORIGIN",
+  };
+  if (/text\/html/i.test(type)) {
+    headers["Content-Security-Policy"] =
+      "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' blob: data: https:; connect-src 'self' https:; frame-src 'none'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'";
+  }
+
+  if (req && req.headers["if-none-match"] === etag) {
+    res.writeHead(304, headers);
+    return res.end();
+  }
+
+  let out = buf;
+  if (COMPRESSIBLE.test(type)) {
+    const enc = negotiate(req?.headers["accept-encoding"]);
+    if (enc && buf.length >= 1024) {
+      out = encodeBody(buf, enc);
+      headers["Content-Encoding"] = enc;
+    }
+  }
+  headers["Content-Length"] = out.length;
+  res.writeHead(status, headers);
+  res.end(out);
+}
+
+function json(res, code, obj, cache = "no-store") {
+  return send(res, res.reqRef || null, code, JSON.stringify(obj), "application/json; charset=utf-8", cache);
+}
+
+function hostAllowed(hostHeader) {
+  if (!hostHeader) return false;
+  let host = String(hostHeader).toLowerCase().trim();
+  if (host.startsWith("[")) {
+    const end = host.indexOf("]");
+    host = end > 0 ? host.slice(1, end) : host;
+  } else {
+    host = host.split(":")[0];
+  }
+  if (host === "localhost" || host === "::1" || host === "0.0.0.0") return true;
+  const own = os.hostname().toLowerCase();
+  if (host === own || host === `${own}.local` || host.endsWith(".ts.net")) return true;
+  const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (m) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    return a === 10 || a === 127 ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254);
+  }
+  return false;
+}
+
+function sameOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const u = new URL(origin);
+    return u.host === req.headers.host;
+  } catch {
+    return false;
+  }
+}
+
+function isPrivateHost(host) {
+  const h = host.toLowerCase();
+  if (h === "localhost" || h.endsWith(".local") || h.endsWith(".internal") || h === "::1" || h === "[::1]") return true;
+  const v4 = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (!v4) return false;
+  const [a, b] = [Number(v4[1]), Number(v4[2])];
+  return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) ||
+    (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+function isPrivateIp(ip) {
+  const v = String(ip || "").toLowerCase();
+  if (!v) return true;
+  if (v.includes(":")) {
+    if (v === "::1" || v === "::") return true;
+    if (v.startsWith("::ffff:")) return isPrivateIp(v.slice(7));
+    return /^(fc|fd|fe8|fe9|fea|feb)/.test(v);
+  }
+  const p = v.split(".").map(Number);
+  if (p.length !== 4 || p.some((n) => !Number.isFinite(n))) return true;
+  return p[0] === 10 || p[0] === 127 || p[0] === 0 || (p[0] === 169 && p[1] === 254) ||
+    (p[0] === 192 && p[1] === 168) || (p[0] === 172 && p[1] >= 16 && p[1] <= 31) || p[0] >= 224;
+}
+
+// Resolve a URL and reject loopback/LAN/link-local targets, including DNS rebinding
+// tricks such as 127.0.0.1.nip.io. Every redirect hop must call this again.
+const dnsGuardCache = new Map();
+
+async function assertPublicUrl(target) {
+  if (!target || !/^https?:$/.test(target.protocol)) throw Object.assign(new Error("blocked"), { status: 400 });
+  if (isPrivateHost(target.hostname)) throw Object.assign(new Error("blocked"), { status: 400 });
+  const host = target.hostname.toLowerCase();
+  const hit = dnsGuardCache.get(host);
+  // Cache only failures: re-resolve allowed hosts so a rebinding DNS answer can
+  // never reuse an old "public" result.
+  if (hit && !hit.ok && Date.now() - hit.at < 60_000) {
+    throw Object.assign(new Error("blocked"), { status: 400 });
+  }
+  let addrs = [];
+  try {
+    addrs = await lookup(target.hostname, { all: true, verbatim: true });
+  } catch {
+    dnsGuardCache.set(host, { at: Date.now(), ok: false });
+    throw Object.assign(new Error("unresolvable"), { status: 400 });
+  }
+  const ok = addrs.length > 0 && !addrs.some((a) => isPrivateIp(a.address));
+  dnsGuardCache.set(host, { at: Date.now(), ok });
+  if (dnsGuardCache.size > 300) dnsGuardCache.clear();
+  if (!ok) throw Object.assign(new Error("blocked"), { status: 400 });
+  return true;
+}
+
+function requestOnce(target, headers, insecure = false) {
+  return new Promise((resolve, reject) => {
+    const lib = target.protocol === "https:" ? https : http;
+    const req = lib.request(
+      target,
+      {
+        method: "GET",
+        headers,
+        rejectUnauthorized: !insecure,
+        timeout: 30000,
+        agent: target.protocol === "https:" ? httpsAgent : httpAgent,
+      },
+      resolve,
+    );
+    req.on("error", reject);
+    req.on("timeout", () => req.destroy(new Error("upstream timeout")));
+    req.end();
+  });
+}
+
+function preferAudio(text) {
+  const lines = text.split(/\r?\n/);
+  const audio = lines.filter((l) => /^#EXT-X-MEDIA:TYPE=AUDIO/i.test(l));
+  if (!audio.length) return text;
+  let best = -1;
+  let bestScore = 99;
+  audio.forEach((l, i) => {
+    const t = l.toLowerCase();
+    const s = /language="ar"|name="arabic/.test(t) ? 0 : /language="en"|name="english/.test(t) ? 1 : 2;
+    if (s < bestScore) { bestScore = s; best = i; }
+  });
+  if (best < 0 || bestScore >= 2) return text;
+  return lines.map((l) => {
+    if (!/^#EXT-X-MEDIA:TYPE=AUDIO/i.test(l)) return l;
+    let out = l.replace(/DEFAULT=(YES|NO)/i, "DEFAULT=NO").replace(/AUTOSELECT=(YES|NO)/i, "AUTOSELECT=NO");
+    if (l === audio[best]) out = out.replace(/DEFAULT=NO/i, "DEFAULT=YES").replace(/AUTOSELECT=NO/i, "AUTOSELECT=YES");
+    return out;
+  }).join("\n");
+}
+
+function proxyHlsText(text, base, referer) {
+  const ref = encodeURIComponent(referer || `${base.protocol}//${base.hostname}/`);
+  const wrap = (u) => {
+    if (!u || /^(data|blob):/i.test(u) || u.startsWith("/api/stream?")) return u;
+    let abs;
+    try { abs = new URL(u, base).href; } catch { return u; }
+    if (!/^https?:/i.test(abs)) return u;
+    return `/api/stream?u=${encodeURIComponent(abs)}&r=${ref}`;
+  };
+  return text
+    .split(/\r?\n/)
+    .map((line) => {
+      const t = line.trim();
+      if (!t) return line;
+      if (t.startsWith("#")) {
+        if (/^#EXT-X-(?:KEY|MAP|MEDIA|I-FRAME-STREAM-INF|SESSION-DATA|PRELOAD-HINT)/i.test(t) && /URI="/i.test(t)) {
+          return line.replace(/URI="([^"]+)"/i, (_, u) => `URI="${wrap(u)}"`);
+        }
+        return line;
+      }
+      return wrap(t);
+    })
+    .join("\n");
+}
+
+async function proxyStream(req, res, src) {
+  let target;
+  try { target = new URL(src); } catch { return json(res, 400, { error: "bad url" }); }
+  try { await assertPublicUrl(target); } catch { return json(res, 400, { error: "blocked" }); }
+
+  const headers = {
+    "User-Agent": UA,
+    Accept: "*/*",
+    Referer:
+      req.headers["x-referer"] ||
+      new URL(req.url || "/", "http://localhost").searchParams.get("r") ||
+      `${target.protocol}//${target.hostname}/`,
+  };
+  if (req.headers.range) headers.Range = req.headers.range;
+
+  // Chrome asks for "bytes=N-" when sniffing large MP4s, and some CDNs answer by
+  // streaming the whole remaining file (1+ GB). Cap open-ended ranges to a few MB
+  // so the player gets a normal seekable chunk instead of a full-file download.
+  if (/^bytes=\d+-$/.test(headers.Range)) {
+    const start = Number(headers.Range.slice(6, -1));
+    const CHUNK = 4 * 1024 * 1024;
+    if (Number.isFinite(start) && start >= 0) headers.Range = `bytes=${start}-${start + CHUNK - 1}`;
+  }
+
+  try {
+    let upstream;
+    try {
+      upstream = await requestOnce(target, headers);
+    } catch (err) {
+      const code = String(err?.code || err?.message || "");
+      if (/CERT|SSL|TLS|VERIFY|LEAF|SIGNATURE|SELF_SIGNED/i.test(code)) upstream = await requestOnce(target, headers, true);
+      else throw err;
+    }
+
+    let hops = 0;
+    while (upstream && [301, 302, 303, 307, 308].includes(upstream.statusCode) && upstream.headers.location && hops++ < 5) {
+      upstream.resume();
+      target = new URL(upstream.headers.location, target);
+      try { await assertPublicUrl(target); } catch { return json(res, 400, { error: "blocked" }); }
+      upstream = await requestOnce(target, headers, true);
+    }
+
+    // Never serve third-party HTML from the ABYSS origin: that turns the proxy
+    // into a same-origin XSS surface.
+    const upstreamType = String(upstream.headers["content-type"] || "");
+    if (/^(text\/html|application\/xhtml)/i.test(upstreamType)) {
+      upstream.resume();
+      return json(res, 415, { error: "unsupported content" });
+    }
+    if (/^image\//i.test(upstreamType)) {
+      upstream.resume();
+      return json(res, 415, { error: "unsupported content" });
+    }
+    const typeOk = !upstreamType || /^(video\/|audio\/|application\/(vnd\.apple\.mpegurl|x-mpegurl|mpegurl|mp4|octet-stream|dash\+xml)|binary\/octet-stream|text\/plain)/i.test(upstreamType);
+    if (!typeOk) {
+      upstream.resume();
+      return json(res, 415, { error: "unsupported content" });
+    }
+
+    const pass = {};
+    for (const k of ["content-type", "content-length", "content-range", "accept-ranges", "last-modified"]) {
+      const v = upstream.headers[k];
+      if (v) pass[k] = v;
+    }
+    if (new URL(req.url || "/", "http://localhost").searchParams.get("dl") === "1") {
+      const name = decodeURIComponent(target.pathname.split("/").pop() || "video.mp4").replace(/["\\]/g, "");
+      pass["Content-Disposition"] = `attachment; filename="${name}"`;
+    }
+
+    // HLS playlists from hosters (vidmoly, streamruby, EarnVids .txt) point at
+    // variant/segment URLs that do not send CORS headers. Rewrite every URI
+    // through this proxy so hls.js keeps working and keeps the Referer.
+    const ct = String(upstream.headers["content-type"] || "");
+    const looksHls = /mpegurl/i.test(ct) || /\.(m3u8|txt)(\?|$)/i.test(target.pathname);
+    if (looksHls && upstream.statusCode === 200) {
+      const chunks = [];
+      let total = 0;
+      let tooLarge = false;
+      for await (const chunk of upstream) {
+        total += chunk.length;
+        if (total > 4 * 1024 * 1024) { tooLarge = true; break; }
+        chunks.push(chunk);
+      }
+      if (tooLarge) {
+        upstream.destroy();
+        return json(res, 502, { error: "playlist too large" });
+      }
+      const text = Buffer.concat(chunks).toString("utf8");
+      if (text.includes("#EXTM3U")) {
+        const body = preferAudio(proxyHlsText(text, target, headers.Referer));
+        res.writeHead(200, {
+          "Content-Type": "application/vnd.apple.mpegurl",
+          "Content-Length": Buffer.byteLength(body),
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+          "Referrer-Policy": "no-referrer",
+        });
+        return res.end(body);
+      }
+      res.writeHead(upstream.statusCode || 200, {
+        ...pass,
+        "Content-Length": Buffer.byteLength(text),
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        "Referrer-Policy": "no-referrer",
+      });
+      return res.end(text);
+    }
+
+    res.writeHead(upstream.statusCode || 200, {
+      ...pass,
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      "Referrer-Policy": "no-referrer",
+    });
+    upstream.pipe(res);
+    upstream.on("error", () => res.destroy());
+    req.on("close", () => upstream?.destroy());
+  } catch {
+    if (!res.headersSent) json(res, 502, { error: "upstream failed" });
+    else res.end();
+  }
+}
+
+function localSummary(text) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  const parts = clean.split(/(?<=[.!?؟])\s+/).filter(Boolean);
+  return parts.slice(0, 2).join(" ").slice(0, 320);
+}
+
+function srtToVtt(input) {
+  const text = String(input || "").replace(/\r+/g, "").replace(/^\uFEFF/, "");
+  const body = text.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
+  const vtt = body.startsWith("WEBVTT") ? body : `WEBVTT\n\n${body}`;
+
+  // Subtitles from the web often carry an ad cue (OpenSubtitles promo, …).
+  const parts = vtt.split(/\n{2,}/);
+  const head = parts.shift() || "WEBVTT";
+  const keep = parts.filter((block) => !/osdb\.link|Open-SUBTITLES|Watch any video online|advertise your product|subscene\.com/i.test(block));
+  return [head, ...keep].join("\n\n");
+}
+
+async function fetchText(url, headers = {}) {  const opts = { headers: { "User-Agent": UA, Accept: "*/*", ...headers } };
+  try {
+    const r = await fetch(url, { ...opts, signal: AbortSignal.timeout(20000) });
+    if (r.ok) return await r.text();
+  } catch {}
+  try {
+    const res = await requestOnce(new URL(url), opts.headers, true);
+    let data = "";
+    res.setEncoding("utf8");
+    for await (const chunk of res) data += chunk;
+    return data;
+  } catch {
+    return "";
+  }
+}
+
+async function fetchSubtitleText(url) {
+  let target;
+  try { target = new URL(url); } catch { return ""; }
+  for (let hop = 0; hop < 4; hop++) {
+    try { await assertPublicUrl(target); } catch { return ""; }
+    let r;
+    try {
+      r = await fetch(target, {
+        headers: { "User-Agent": UA, Accept: "*/*" },
+        redirect: "manual",
+        signal: AbortSignal.timeout(20000),
+      });
+    } catch {
+      return "";
+    }
+    if ([301, 302, 303, 307, 308].includes(r.status) && r.headers.get("location")) {
+      try { target = new URL(r.headers.get("location"), target); } catch { return ""; }
+      continue;
+    }
+    if (!r.ok) return "";
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.length > 3 * 1024 * 1024) return "";
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(buf);
+    } catch {
+      try {
+        return new TextDecoder("windows-1256").decode(buf);
+      } catch {
+        return buf.toString("utf8");
+      }
+    }
+  }
+  return "";
+}
+
+async function serveStatic(res, pathname) {
+  let rel = pathname === "/" ? "index.html" : String(pathname).replace(/^[/\\]+/, "");
+  if (rel.endsWith("/")) rel += "index.html";
+  const file = path.join(PUBLIC, rel);
+  const inside = path.relative(PUBLIC, file);
+  if (inside.startsWith("..") || path.isAbsolute(inside)) return notFound(res);
+  try {
+    const buf = await readFile(file);
+    const ext = path.extname(file).toLowerCase();
+    const immutable = [".css", ".js", ".woff2", ".png", ".jpg", ".webp", ".svg"].includes(ext) && !file.endsWith("sw.js");
+    const cache = file.endsWith("sw.js")
+      ? "no-cache"
+      : [".html"].includes(ext)
+        ? "no-cache"
+        : immutable
+          ? "public, max-age=31536000, immutable"
+          : "public, max-age=600";
+    return send(res, res.reqRef || null, 200, buf, MIME[ext] || "application/octet-stream", cache);
+  } catch {
+    notFound(res);
+  }
+}
+
+function notFound(res) {
+  res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("404");
+}
+
+async function readBody(req, limit = 8192) {
+  let body = "";
+  let tooLarge = false;
+  for await (const c of req) {
+    if (tooLarge) continue; // drain, keep the keep-alive connection healthy
+    body += c;
+    if (body.length > limit) {
+      tooLarge = true;
+      body = "";
+    }
+  }
+  if (tooLarge) {
+    const err = new Error("too large");
+    err.status = 413;
+    throw err;
+  }
+  try { return JSON.parse(body || "{}"); } catch { return {}; }
+}
+
+/* ------------------------------------------------------------------ */
+/* Server                                                              */
+/* ------------------------------------------------------------------ */
+
+const busyCounts = new Map();
+function guardBusy(res, key, max) {
+  const n = busyCounts.get(key) || 0;
+  if (n >= max) return false;
+  busyCounts.set(key, n + 1);
+  res.on("close", () => busyCounts.set(key, Math.max(0, (busyCounts.get(key) || 1) - 1)));
+  return true;
+}
+
+const server = http.createServer(async (req, res) => {
+  res.reqRef = req;
+  if (!hostAllowed(req.headers.host)) {
+    res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+    return res.end("403 forbidden host");
+  }
+  let url;
+  try {
+    url = new URL(req.url || "/", "http://localhost");
+  } catch {
+    res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+    return res.end("400");
+  }
+  const p = url.pathname;
+  if (req.method === "POST" && !sameOrigin(req)) return json(res, 403, { error: "origin" });
+
+  if (p === "/" && typeof res.writeEarlyHints === "function") {
+    try {
+      res.writeEarlyHints({
+        link: [
+          "<https://wsrv.nl>; rel=preconnect",
+          "<https://image.tmdb.org>; rel=preconnect",
+          "<https://fonts.gstatic.com>; rel=preconnect",
+        ],
+      });
+    } catch {}
+  }
+
+  try {
+    if (p === "/api/read/image") {
+      const raw = url.searchParams.get("url") || "";
+      let target;
+      try { target = new URL(raw); } catch { return json(res, 400, { error: "bad image url" }); }
+      const host = target.hostname.toLowerCase();
+      const allowed =
+        /(^|\.)2xstorage\.com$/.test(host) || /(^|\.)appswat\.com$/.test(host) ||
+        /(^|\.)mangadex\.org$/.test(host) || /(^|\.)mangalik\.net$/.test(host) ||
+        /(^|\.)mangalekpro\.com$/.test(host) || /(^|\.)manga-spark\.com$/.test(host) ||
+        /(^|\.)like-manga\.net$/.test(host) ||
+        /(^|\.)xoxocomic\.com$/.test(host) ||
+        /(^|\.)novelphoenix\.com$/.test(host) ||
+        /(^|\.)comick\.(pictures|dev|io)$/.test(host) || /(^|\.)shamela\.ws$/.test(host) ||
+        /(^|\.)gutenberg\.org$/.test(host);
+      if (!allowed) return json(res, 403, { error: "image host not allowed" });
+      const referer = host.includes("appswat") ? "https://appswat.com/" :
+        host.includes("2xstorage") ? "https://www.mangagoku.com/" :
+        host.includes("like-manga") || host.includes("manga-spark") ? "https://mangalekpro.com/" :
+        host.includes("xoxocomic") ? "https://xoxocomic.com/" :
+        host.includes("comick") ? "https://comick.io/" : "";
+      try {
+        const upstream = await fetch(target.href, {
+          headers: { "User-Agent": UA, ...(referer ? { Referer: referer } : {}) },
+          signal: AbortSignal.timeout(30000),
+        });
+        if (!upstream.ok) return json(res, 502, { error: "image unavailable" });
+        const type = upstream.headers.get("content-type") || "image/webp";
+        const buffer = Buffer.from(await upstream.arrayBuffer());
+        res.writeHead(200, {
+          "Content-Type": type,
+          "Content-Length": buffer.length,
+          "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
+          "X-Content-Type-Options": "nosniff",
+        });
+        return res.end(buffer);
+      } catch (error) {
+        console.error("reader image failed:", target.href, error?.name, error?.message);
+        return json(res, 504, { error: "image timeout" });
+      }
+    }
+
+    if (p.startsWith("/api/read/")) {
+      if (req.method !== "POST") return json(res, 405, { error: "use POST" });
+      const input = await readBody(req, 4096);
+      const kind = String(input.kind || "").toLowerCase();
+      const source = String(input.source || "").toLowerCase();
+      const allowed = READER_SOURCES[kind];
+      if (!allowed || !allowed.has(source)) return json(res, 400, { error: "unknown reader source" });
+      const id = String(input.id || "").slice(0, 500);
+      const q = String(input.q || "").slice(0, 200);
+      const chapter = String(input.chapter || "").slice(0, 200);
+      const lang = String(input.lang || (kind === "classic" ? (source === "shamela" ? "ar" : "en") : "en")).slice(0, 8);
+      const page = Math.max(1, Math.min(10000, Math.floor(Number(input.page || 1) || 1)));
+      const base = ["--kind", kind, "--source", source, "--lang", lang, "--page", String(page)];
+      let command = "";
+      let extra = [];
+      if (p === "/api/read/search") {
+        if (!q) return json(res, 400, { error: "search q is required" });
+        command = "search"; extra = ["--q", q];
+      } else if (p === "/api/read/info") {
+        if (!id) return json(res, 400, { error: "id is required" });
+        command = "info"; extra = ["--id", id];
+      } else if (p === "/api/read/chapters") {
+        if (!id) return json(res, 400, { error: "id is required" });
+        command = "chapters"; extra = ["--id", id];
+      } else if (p === "/api/read/content") {
+        if (!id || !chapter) return json(res, 400, { error: "id and chapter are required" });
+        command = "content"; extra = ["--id", id, "--chapter", chapter];
+      } else {
+        return json(res, 404, { error: "unknown reader action" });
+      }
+      const args = [command, ...base, ...extra];
+      const key = args.join("\u0001");
+      const value = await cachedReader(key, args, command === "content" ? 120000 : 90000);
+      if (!value) return json(res, 503, { error: "Reader service is unavailable" });
+      if (value.error) return json(res, 502, { error: value.error });
+      return json(res, 200, value, "no-store");
+    }
+
+    if (p === "/api/rows") {
+      return json(res, 200, { rows: ALL_ROWS.map(({ id, type, group, title, note }) => ({ id, type, group, title, note })) }, "public, max-age=300, stale-while-revalidate=3600");
+    }
+
+    if (p === "/api/catalog") {
+      const type = url.searchParams.get("type") === "series" ? "series" : "movie";
+      const id = url.searchParams.get("id") || "";
+      const skip = Math.max(0, Math.floor(Number(url.searchParams.get("skip") || 0) || 0));
+      const row = ALL_ROWS.find((r) => r.id === id && (r.type === type || r.tmdb));
+      if (!row) return json(res, 400, { error: "unknown catalog" });
+      const items = (await fetchRowPage(row, skip)).filter((it) => !junkItem(it));
+      remember(items, row.group);
+      return json(res, 200, {
+        items: items.map((it) => ({ ...publicItem(it), group: row.group, tmdb: it.tmdb || null })),
+        skip,
+        pageSize: items.length,
+      }, "public, max-age=60, stale-while-revalidate=600");
+    }
+
+    if (p === "/api/library") {
+      const group = ["world", "movie", "series", "anime"].includes(url.searchParams.get("group"))
+        ? url.searchParams.get("group")
+        : "world";
+      const pageRaw = Math.max(1, Math.floor(Number(url.searchParams.get("page") || 1) || 1));
+      if (pageRaw > 80) return json(res, 200, { items: [], page: 80, hasMore: false }, "public, max-age=60");
+      const page = pageRaw;
+      const genre = String(url.searchParams.get("genre") || "");
+      const lang = String(url.searchParams.get("lang") || "");
+      const sort = ["popular", "rating", "newest", "az"].includes(url.searchParams.get("sort"))
+        ? url.searchParams.get("sort")
+        : "popular";
+      const decade = String(url.searchParams.get("decade") || "");
+      let yearFrom = null;
+      let yearTo = null;
+      if (/^\d{4}$/.test(decade)) {
+        yearFrom = Number(decade);
+        yearTo = Number(decade);
+      } else if (/^\d{4}s$/.test(decade)) {
+        yearFrom = Number(decade.slice(0, 4));
+        yearTo = yearFrom + 9;
+      }
+
+      if (group === "anime") {
+        const sortMap = { popular: "POPULARITY_DESC", rating: "SCORE_DESC", newest: "START_DATE_DESC", az: "TITLE_ROMAJI" };
+        const genreMap = {
+          action: "Action", drama: "Drama", comedy: "Comedy", horror: "Horror", "sci-fi": "Sci-Fi",
+          romance: "Romance", animation: "Animation", documentary: "Documentary", family: "Family",
+          mystery: "Mystery", adventure: "Adventure", crime: "Crime", thriller: "Thriller", fantasy: "Fantasy",
+        };
+        const row = { id: "library", group: "anime", type: "series", anilist: { sort: sortMap[sort], genre: genreMap[genre] || null } };
+        const items = await anilistPage(row, page);
+        return json(res, 200, {
+          items: items.map((it) => ({ ...publicItem(it), group: "anime", tmdb: null })),
+          page,
+          hasMore: page < 20 && items.length > 0,
+        }, "public, max-age=60, stale-while-revalidate=600");
+      }
+
+      const typeParam = url.searchParams.get("type");
+      const type = group === "movie" ? "movie" : group === "series" ? "series"
+        : typeParam === "movie" ? "movie" : typeParam === "series" ? "series" : "any";
+      const language = lang || "";
+      const items = await tmdbFiltered({
+        type,
+        genres: genre ? [genre] : [],
+        language,
+        yearFrom,
+        yearTo,
+        pages: 1,
+        startPage: page,
+        sort,
+      });
+      remember(items, group);
+
+      // Merge provider-native Arabic rows into every page, not just page 1, so the
+      // library stays complete as the user scrolls. They are skipped when a
+      // language filter is used because native rows rarely carry language data.
+      let nativeItems = [];
+      let nativeMore = false;
+      if ((group === "movie" || group === "series") && (!lang || lang === "ar")) {
+        try {
+          const native = searchIndex.length
+            ? { items: searchIndex.filter((it) => it._group === group || (it.groups || []).includes(group)) }
+            : await browseGroup(group, 0);
+          const words = genre ? (GENRES_AR[genre] || [genre]).map((w) => norm(w)) : [];
+          const seenIds = new Set(items.map((it) => it.id));
+          const seenNames = new Set(items.map((it) => itemKey(it)));
+          const pool = (native.items || []).filter((it) => {
+            if (!it?.id || seenIds.has(it.id)) return false;
+            if (type !== "any" && it.type && it.type !== type) return false;
+            if (words.length && (it.genres || []).length && !(it.genres || []).some((g) => words.some((w) => norm(g).includes(w)))) return false;
+            if (yearFrom || yearTo) {
+              const y = Number(String(it.year || "").match(/\d{4}/)?.[0] || 0);
+              // Unknown year still shows: providers often omit dates.
+              if (y && ((yearFrom && y < yearFrom) || (yearTo && y > yearTo))) return false;
+            }
+            const key = itemKey(it);
+            if (seenNames.has(key)) return false;
+            seenNames.add(key);
+            seenIds.add(it.id);
+            return true;
+          });
+          if (sort === "newest") {
+            pool.sort((a, b) => Number(String(b.year || "").match(/\d{4}/)?.[0] || 0) - Number(String(a.year || "").match(/\d{4}/)?.[0] || 0));
+          } else if (sort === "rating") {
+            pool.sort((a, b) => Number(String(b.rating || "").replace(/[^\d.]/g, "")) - Number(String(a.rating || "").replace(/[^\d.]/g, "")));
+          } else if (sort === "az") {
+            pool.sort((a, b) => String(a.name || "").localeCompare(String(b.name || "Guest"), "ar"));
+          }
+          const NATIVE_PER_PAGE = 20;
+          const start = (page - 1) * NATIVE_PER_PAGE;
+          nativeItems = pool.slice(start, start + NATIVE_PER_PAGE);
+          nativeMore = pool.length > start + NATIVE_PER_PAGE;
+        } catch {}
+      }
+
+      const merged = [];
+      const seenMerged = new Set();
+      for (const it of [
+        ...items.map((it) => ({ ...publicItem(it), group, tmdb: it.tmdb || null })),
+        ...nativeItems.map((it) => ({ ...it, group })),
+      ]) {
+        const key = itemKey(it);
+        if (key && seenMerged.has(key)) continue;
+        if (key) seenMerged.add(key);
+        merged.push(it);
+      }
+      const allItems = merged;
+      if (sort === "newest") {
+        allItems.sort((a, b) => Number(String(b.year || "").match(/\d{4}/)?.[0] || 0) - Number(String(a.year || "").match(/\d{4}/)?.[0] || 0));
+      } else if (sort === "rating") {
+        allItems.sort((a, b) => Number(String(b.rating || "").replace(/[^\d.]/g, "")) - Number(String(a.rating || "").replace(/[^\d.]/g, "")));
+      } else if (sort === "az") {
+        allItems.sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), "ar"));
+      }
+      return json(res, 200, {
+        items: allItems,
+        page,
+        hasMore: page < 80 && (items.length > 0 || nativeMore),
+      }, "public, max-age=60, stale-while-revalidate=600");
+    }
+
+    if (p === "/api/browse") {
+      if (!guardBusy(res, "browse", 30)) return json(res, 429, { error: "busy" });
+      const group = ["world", "movie", "series", "anime"].includes(url.searchParams.get("group"))
+        ? url.searchParams.get("group")
+        : "world";
+      const page = Math.max(0, Math.floor(Number(url.searchParams.get("page") || 0) || 0));
+      return json(res, 200, await browseGroup(group, page), "public, max-age=60, stale-while-revalidate=600");
+    }
+
+    if (p === "/api/item") {
+      const id = url.searchParams.get("id") || "";
+      const wantType = url.searchParams.get("type") || "";
+      if (itemIndex.has(id)) return json(res, 200, { item: itemPayload(itemIndex.get(id)) }, "public, max-age=300, stale-while-revalidate=600");
+      const malMatch = /^mal:(\d+)$/i.exec(id);
+      const anilistMatch = /^anilist:(\d+)$/i.exec(id);
+      if (malMatch || anilistMatch) {
+        const media = await anilistMedia(malMatch ? { idMal: Number(malMatch[1]) } : { id: Number(anilistMatch[1]) });
+        if (media) {
+          const item = {
+            id,
+            mal: media.idMal,
+            type: media.format === "MOVIE" ? "movie" : "series",
+            name: media.title?.english || media.title?.romaji || media.title?.native || "",
+            poster: media.coverImage?.extraLarge || media.coverImage?.large || "",
+            background: media.bannerImage || media.coverImage?.extraLarge || "",
+            description: String(media.description || "").replace(/<[^>]+>/g, "").slice(0, 700),
+            releaseInfo: media.seasonYear ? String(media.seasonYear) : "",
+            imdbRating: media.averageScore ? (media.averageScore / 10).toFixed(1) : "",
+            genres: media.genres || [],
+            lang: "ja",
+            group: "anime",
+          };
+          remember([item], "anime");
+          return json(res, 200, { item: itemPayload(item) }, "public, max-age=300, stale-while-revalidate=600");
+        }
+      }
+      if (/^tt\d+$/i.test(id)) {
+        const target = await resolveTmdbId(id, wantType === "series" ? "series" : "movie");
+        if (target) {
+          const world = await tmdbItemById(target.tmdb, target.media === "tv" ? "series" : "movie");
+          if (world) {
+            remember([world], "world");
+            return json(res, 200, { item: { ...publicItem(world), group: "world", tmdb: world.tmdb } }, "public, max-age=300, stale-while-revalidate=600");
+          }
+        }
+      }
+      if (/^\d+$/.test(id)) {
+        const first = wantType === "series" ? "series" : "movie";
+        const second = first === "series" ? "movie" : "series";
+        const world = (await tmdbItemById(id, first)) || (await tmdbItemById(id, second));
+        if (world) {
+          remember([world]);
+          return json(res, 200, { item: { ...publicItem(world), group: "world", tmdb: world.tmdb } }, "public, max-age=300, stale-while-revalidate=600");
+        }
+      }
+      const prefix = (/^([a-z0-9][a-z0-9-]*)_/i.exec(id) || [])[1]?.toLowerCase() || "";
+      const nativeRows = prefix
+        ? ROWS.filter((r) => r.id.toLowerCase().includes(prefix))
+        : [];
+      const scanRows = nativeRows.length ? nativeRows : ROWS.slice(0, 10);
+      for (const row of scanRows) {
+        for (const skip of nativeRows.length ? [0, PAGE] : [0]) {
+          const items = await fetchRowPage(row, skip);
+          remember(items, row.group);
+          if (itemIndex.has(id)) return json(res, 200, { item: itemPayload(itemIndex.get(id)) }, "public, max-age=300, stale-while-revalidate=600");
+        }
+      }
+      return json(res, 404, { error: "not found" });
+    }
+
+    if (p === "/api/suggest") {
+      if (!guardBusy(res, "suggest", 20)) return json(res, 429, { error: "busy" });
+      const raw = String(url.searchParams.get("q") || "").slice(0, 120);
+      const q = normQuery(raw);
+      if (q.length < 2) return json(res, 200, { items: [] }, "public, max-age=120");
+      const suggestion = suggestCache.get(q);
+      if (suggestion && Date.now() - suggestion.at < 5 * 60 * 1000) {
+        return json(res, 200, suggestion.data, "public, max-age=120");
+      }
+      const tokens = indexTokens(q);
+      const qc = q.replace(/\s+/g, "");
+      const scored = [];
+      for (const d of ensureSuggestDocs()) {
+        const { it, n: t, alt } = d;
+        let s = 0;
+        if (t === q || alt === q) s = 6;
+        else if (t.replace(/\s+/g, "") === qc || alt.replace(/\s+/g, "") === qc) s = 5;
+        else if (t.startsWith(q) || alt.startsWith(q)) s = 4;
+        else if (t.includes(q) || alt.includes(q)) s = 3;
+        else if (tokens.length && tokensMatchText(`${t} ${alt}`, tokens)) s = 2;
+        else if (d.key.includes(q)) s = 1;
+        if (s) scored.push({ it, s });
+      }
+      scored.sort((a, b) => b.s - a.s || Number(b.it.popularity || 0) - Number(a.it.popularity || 0));
+      const seenS = new Set();
+      const picked = [];
+      for (const { it } of scored) {
+        const k = itemKey(it);
+        if (seenS.has(k)) continue;
+        seenS.add(k);
+        picked.push(it);
+        if (picked.length >= 8) break;
+      }
+      const data = {
+        items: picked.map((it) => ({ ...publicItem(it), group: it._group || "world", tmdb: it.tmdb || null })),
+      };
+      suggestCache.set(q, { at: Date.now(), data });
+      if (suggestCache.size > 500) suggestCache.delete(suggestCache.keys().next().value);
+      return json(res, 200, data, "public, max-age=120");
+    }
+
+    if (p === "/api/search") {
+      if (!guardBusy(res, "search", 40)) return json(res, 429, { error: "busy" });
+      const raw = String(url.searchParams.get("q") || "").slice(0, 120);
+      const q = normQuery(raw);
+      if (q.length < 2) return json(res, 200, { items: [] });
+
+      const ck = `s:${url.searchParams.toString()}`;
+      const cachedSearch = searchCache.get(ck);
+      if (cachedSearch && Date.now() - cachedSearch.at < 5 * 60 * 1000) {
+        return json(res, 200, cachedSearch.data, "public, max-age=300");
+      }
+
+      const variants = searchVariants(raw);
+      const cleanedQuery = String(raw)
+        .split(/\s+/)
+        .filter((w) => w && !STOP.has(norm(w)) && !/^(19|20)\d{2}$/.test(w))
+        .join(" ");
+      const typeQueries = [...new Set([raw, cleanedQuery].filter(Boolean))].slice(0, 2);
+      const tokens = indexTokens(q);
+      // Generic words ("مسلسل", "فيلم", "مترجم", years) should not dilute title
+      // matching: "مسلسل الاختيار" must rank like "الاختيار".
+      const qTitle = tokens.length ? tokens.join(" ") : q;
+      const qTitleCompact = qTitle.replace(/\s+/g, "");
+      let indexed = null;
+      if (searchIndex.length) {
+        const qc = q.replace(/\s+/g, "");
+        const allIndexed = searchIndex.filter((it) => matchesIndex(it, q, tokens));
+        const titleHit = (it) => {
+          const t = norm(`${it.name || ""} ${it.original || ""}`);
+          return t.includes(qTitle) || t.replace(/\s+/g, "").includes(qTitleCompact) || (tokens.length > 0 && tokensMatchText(t, tokens));
+        };
+        // Prefer title matches before capping: description-only matches are what
+        // made broad queries ("الاختيار", "الهيبة") look like random noise.
+        const strong = allIndexed.filter(titleHit);
+        indexed = (strong.length ? strong : allIndexed).slice(0, 300);
+      }
+      const needImdb = (indexed?.length || 0) < 3 && q.length >= 3;
+      const [worldLists, fallbackLocal, people, enLists, imdbLists] = await Promise.all([
+        Promise.all([
+          ...variants.map((v) => tmdbSearch(v, 1).catch(() => [])),
+          ...typeQueries.flatMap((v) => [
+            tmdbSearchType(v, "tv", 1).catch(() => []),
+            tmdbSearchType(v, "movie", 1).catch(() => []),
+          ]),
+        ]),
+        indexed === null ? searchRows(q, { maxRows: 10, timeoutMs: 1200 }).catch(() => []) : Promise.resolve([]),
+        tmdbPersonSearch(raw).catch(() => []),
+        // English titles give TMDB's real relevance order (localized results can
+        // push spin-offs above the original show).
+        Promise.all(typeQueries.flatMap((v) => [
+          tmdbSearchType(v, "tv", 1, "en-US").catch(() => []),
+          tmdbSearchType(v, "movie", 1, "en-US").catch(() => []),
+        ])),
+        needImdb ? cinemetaSearch(raw).catch(() => []) : Promise.resolve([]),
+      ]);
+      const imdbItems = imdbLists.flat();
+      const english = enLists.flat();
+      const enScore = new Map();
+      const stripArticle = (t) => t.replace(/^(?:the|a|an|ال)\s+/, "");
+      english.forEach((it, idx) => {
+        const n = norm(it.name || "");
+        const alt = norm(it.original || "");
+        const qc = qTitleCompact;
+        let s = 0;
+        if (n === qTitle || alt === qTitle) s = 5;
+        else if (stripArticle(n) === qTitle || stripArticle(alt) === qTitle) s = 5;
+        else if (n.replace(/\s+/g, "") === qc || alt.replace(/\s+/g, "") === qc) s = 4.8;
+        else if (n.startsWith(qTitle) || alt.startsWith(qTitle)) s = 3.5;
+        else if (n.includes(qTitle) || alt.includes(qTitle)) s = 2;
+        else if (tokens.length && tokensMatchText(`${n} ${alt}`, tokens)) s = 1;
+        // TMDB's own order is a strong relevance signal: reward early ranks.
+        if (s) s += Math.max(0, 20 - idx) * 0.03;
+        if (s > (enScore.get(it.id) || 0)) enScore.set(it.id, s);
+      });
+      // Keep TMDB's own relevance order; the score sort below moves exact title
+      // matches up without throwing away valid localized-title hits.
+      const descriptiveQuery = /مسلسل|مسلسلات|افلام|أفلام|انمي|أنمي|تركي|هندي|كوري|عربي|اجنبي|أفضل|افضل|bollywood|hindi|turkish|korean|anime|drama|عشق/i.test(raw);
+      let descIntent = null;
+      const worldFinal = descriptiveQuery ? [] : worldLists.flat().slice(0, 24);
+      // Actor queries: return their best-known titles alongside the person chip.
+      const personCredits = people.length ? await tmdbPersonCredits(people[0].id).catch(() => []) : [];
+      // Descriptive queries ("مسلسلات تركية", "أفضل أفلام 2025") are better served
+      // by TMDB discovery than by title search.
+      let discovered = [];
+      if (descriptiveQuery) {
+        descIntent = localParse(raw);
+        const intent = descIntent;
+        discovered = await tmdbFiltered({
+          type: intent.type,
+          genres: intent.genres,
+          language: intent.language || "",
+          yearFrom: intent.yearFrom,
+          yearTo: intent.yearTo,
+          pages: 1,
+        }).catch(() => []);
+      }
+      const discoveredIds = new Set(discovered.map((x) => x.id));
+      const discoveryBoost = descIntent?.language ? 5.5 : 2.6;
+      let local = indexed !== null ? indexed : fallbackLocal;
+      let localFromFallback = indexed === null;
+      // Weak or empty index hits trigger a live row scan so brand-new titles are
+      // found even before the next index rebuild.
+      if (indexed !== null && !local.length) {
+        const live = await searchRows(q, { maxRows: 10, timeoutMs: 1000 }).catch(() => []);
+        const qc = q.replace(/\s+/g, "");
+        const liveMatched = live.filter((it) => {
+          const n = norm(it.name);
+          return n.includes(q) || n.replace(/\s+/g, "").includes(qc) || norm(it.description).includes(q);
+        });
+        if (liveMatched.length) {
+          const have = new Set(local.map((it) => it.id));
+          local = [...local, ...liveMatched.filter((it) => !have.has(it.id))];
+        }
+        if (!local.length) localFromFallback = true;
+      }
+
+      const fType = url.searchParams.get("type") || "";
+      const fYear = url.searchParams.get("year") || "";
+      const fGenre = url.searchParams.get("genre") || "";
+
+      const seen = new Set();
+      const seenCanon = new Map();
+      const qCompact = q.replace(/\s+/g, "");
+      const canon = (it) => {
+        const y = String(it.releaseInfo || it.year || "").slice(0, 4);
+        const year = /^\d{4}$/.test(y) ? y : "";
+        // Provider ids often list the same show as both "movie" and "series";
+        // treat native items by title alone so those collapse into one card.
+        // TMDB ids keep their type so a film and a series with one name survive.
+        const isNative = !/^\d+$/.test(String(it.id || "")) && !/^tt\d+$/i.test(String(it.id || ""));
+        const kind = isNative ? "native" : /series|tv/i.test(it.type || "") ? "series" : "movie";
+        const base = `${kind}|${titleKey(it.name)}`;
+        if (!base.endsWith("|")) {
+          const years = seenCanon.get(base);
+          if (!years) {
+            seenCanon.set(base, [year]);
+            return true;
+          }
+          // Missing year merges into the known title; different known years are
+          // treated as distinct releases/seasons.
+          if (!year || years.includes("") || years.includes(year)) return false;
+          years.push(year);
+        }
+        return true;
+      };
+      const matchesQuery = (it) => {
+        const n = norm(`${it.name || ""} ${it.original || ""}`);
+        return n.includes(q) || n.replace(/\s+/g, "").includes(qCompact) || norm(it.description).includes(q) || tokensMatchText(n, tokens);
+      };
+      const relevance = (it) => {
+        const n = norm(it.name);
+        const alt = norm(it.original || "");
+        const text = `${n} ${alt}`.trim();
+        const n2 = n.replace(/^(?:the|a|an|ال)\s+/, "");
+        const alt2 = alt.replace(/^(?:the|a|an|ال)\s+/, "");
+        let s = 0;
+        const qForms = qTitle && qTitle !== q ? [q, qTitle] : [q];
+        const qcForms = [qCompact, qTitleCompact].filter((v, i, a) => v && a.indexOf(v) === i);
+        if (qForms.includes(n) || qForms.includes(alt)) s = 5;
+        else if (qForms.includes(n2) || qForms.includes(alt2)) s = 5;
+        else if (qcForms.includes(n.replace(/\s+/g, "")) || qcForms.includes(alt.replace(/\s+/g, ""))) s = 4.8;
+        else if (qForms.some((v) => n.startsWith(v) || alt.startsWith(v))) s = 3.2;
+        else if (qForms.some((v) => n.includes(v) || alt.includes(v))) s = 1.8;
+        else if (tokens.length && tokensMatchText(text, tokens)) s = 0.8;
+        s = Math.max(s, enScore.get(it.id) || 0);
+        if (s > 0) {
+          if (!/^\d+$/.test(String(it.id || ""))) s += 0.15;
+          if (it.year || it.releaseInfo) s += 0.25;
+          if (it.poster) s += 0.1;
+          if (it.rating) s += Math.min(Number(String(it.rating).replace(/[^\d.]/g, "")) / 20, 0.4);
+          s += Math.min(Number(it.popularity || 0) / 2000, 1.2);
+        }
+        if (descriptiveQuery && discoveredIds.has(it.id)) s = Math.max(s, discoveryBoost);
+        return s;
+      };
+      const localMatched = localFromFallback ? local.filter(matchesQuery) : local;
+      const poolItems = [
+        ...localMatched,
+        ...personCredits,
+        ...worldFinal,
+        ...english.slice(0, 16),
+        ...imdbItems.slice(0, 12),
+        ...discovered.slice(0, 12),
+      ]
+        .filter((it) => (seen.has(it.id) ? false : seen.add(it.id)))
+        .filter((it) => canon(it))
+        .filter((it) => {
+          if (fType === "movie" && it.type !== "movie") return false;
+          if (fType === "series" && it.type !== "series") return false;
+          if (fYear) {
+            const y = String(it.releaseInfo || it.year || "");
+            if (/^\d{4}s$/.test(fYear)) {
+              if (!y.startsWith(fYear.slice(0, 3))) return false;
+            } else if (!y.includes(fYear)) {
+              return false;
+            }
+          }
+          if (fGenre) {
+            const words = (GENRES_AR[fGenre] || [fGenre]).map((w) => norm(w));
+            if (!(it.genres || []).some((g) => words.some((w) => norm(g).includes(w)))) return false;
+          }
+          if (descriptiveQuery && descIntent) {
+            if (descIntent.type === "series" && it.type !== "series") return false;
+            if (descIntent.type === "movie" && it.type !== "movie") return false;
+            if (descIntent.yearFrom) {
+              const y = Number(String(it.releaseInfo || it.year || "").match(/\d{4}/)?.[0] || 0);
+              if (y && (y < descIntent.yearFrom || y > (descIntent.yearTo || descIntent.yearFrom))) return false;
+            }
+          }
+          return true;
+        })
+        .map((it) => ({ it, s: relevance(it) }));
+      const hasPositive = poolItems.some((x) => x.s > 0);
+      // If we have relevant titles, drop the rest (search noise). For actor queries
+      // and descriptive intent, keep the extra rows. With no positive match at all,
+      // keep only near-misses instead of arbitrary TMDB rows.
+      const creditIds = new Set(personCredits.map((x) => x.id));
+      const nearMiss = (it) => {
+        const n = norm(`${it.name || ""} ${it.original || ""}`);
+        return tokens.some((t) => t.length >= 3 && n.includes(t.slice(0, Math.max(3, t.length - 1))));
+      };
+      const ranked = descriptiveQuery
+        ? poolItems
+        : people.length
+          ? poolItems.filter((x) => x.s > 0 || creditIds.has(x.it.id))
+          : hasPositive ? poolItems.filter((x) => x.s > 0) : poolItems.filter((x) => nearMiss(x.it));
+      const items = ranked
+        .sort((a, b) => b.s - a.s)
+        .slice(0, 80)
+        .map(({ it }) => ({ ...publicItem(it), group: it._group || it.group || "world", tmdb: it.tmdb || null }));
+      const debug = url.searchParams.get("dbg") === "1"
+        ? ranked.slice(0, 15).map((x) => ({ id: x.it.id, s: x.s, name: x.it.name }))
+        : undefined;
+
+      remember(items);
+      const data = { items, people, debug };
+      searchCache.set(ck, { at: Date.now(), data });
+      if (searchCache.size > 300) searchCache.delete(searchCache.keys().next().value);
+      return json(res, 200, data, "public, max-age=300");
+    }
+
+    if (p === "/api/smart-search") {
+      const q = String(url.searchParams.get("q") || "").slice(0, 120);
+      if (!String(q).trim()) return json(res, 200, { engine: "local", parsed: null, items: [] });
+
+      const sk = `sm:${norm(q)}`;
+      const cachedSmart = smartCache.get(sk);
+      if (cachedSmart && Date.now() - cachedSmart.at < 15 * 60 * 1000) {
+        return json(res, 200, cachedSmart.data, "public, max-age=900");
+      }
+
+      const data = await smartSearch(q);
+      const fType = url.searchParams.get("type") || "";
+      const fYear = url.searchParams.get("year") || "";
+      const fGenre = url.searchParams.get("genre") || "";
+      if (fType || fYear || fGenre) {
+        data.items = (data.items || []).filter((it) => {
+          if (fType && it.type !== fType) return false;
+          if (fYear) {
+            const y = String(it.year || "");
+            if (/^\d{4}s$/.test(fYear)) {
+              if (!y.startsWith(fYear.slice(0, 3))) return false;
+            } else if (!y.includes(fYear)) return false;
+          }
+          if (fGenre) {
+            const words = (GENRES_AR[fGenre] || [fGenre]).map((w) => norm(w));
+            if (!(it.genres || []).some((g) => words.some((w) => norm(g).includes(w)))) return false;
+          }
+          return true;
+        });
+      }
+      smartCache.set(sk, { at: Date.now(), data });
+      if (smartCache.size > 200) smartCache.delete(smartCache.keys().next().value);
+      return json(res, 200, data, "public, max-age=900");
+    }
+
+    if (p === "/api/meta") {
+      const id = url.searchParams.get("id") || "";
+      const type = url.searchParams.get("type") || "movie";
+      const name = url.searchParams.get("name") || "Guest";
+      const malId = url.searchParams.get("mal") || "";
+      const meta = await getMeta({ id, type, name, malId });
+      return json(res, 200, { meta, engine: NV_KEY ? "nvidia-ready" : "offline" }, "public, max-age=600, stale-while-revalidate=3600");
+    }
+
+    if (p === "/api/similar") {
+      const id = url.searchParams.get("id") || "";
+      const type = url.searchParams.get("type") || "movie";
+      const target = await resolveTmdbId(id, type);
+      if (!target) return json(res, 200, { items: [] });
+
+      let data = await fetchJson(
+        `${TMDB}/${target.media}/${target.tmdb}/recommendations?api_key=${TMDB_KEY}&language=${TMDB_LANG}&page=1`,
+        { ttl: META_TTL },
+      );
+      let results = data?.results || [];
+      if (!results.length) {
+        data = await fetchJson(
+          `${TMDB}/${target.media}/${target.tmdb}/similar?api_key=${TMDB_KEY}&language=${TMDB_LANG}&page=1`,
+          { ttl: META_TTL },
+        );
+        results = data?.results || [];
+      }
+
+      const items = results.map((r) => tmdbToItem(r, target.media)).filter(Boolean).slice(0, 18);
+      remember(items);
+      return json(res, 200, { items: items.map(publicItem) }, "public, max-age=3600, stale-while-revalidate=86400");
+    }
+
+    if (p === "/api/collection") {
+      const id = url.searchParams.get("id") || "";
+      const type = url.searchParams.get("type") || "movie";
+      if (type !== "movie") return json(res, 200, { items: [], name: "" });
+
+      const target = await resolveTmdbId(id, "movie");
+      if (!target || target.media !== "movie") return json(res, 200, { items: [], name: "" });
+
+      const details = await fetchJson(
+        `${TMDB}/movie/${target.tmdb}?api_key=${TMDB_KEY}&language=${TMDB_LANG}`,
+        { ttl: META_TTL },
+      );
+      const cid = details?.belongs_to_collection?.id;
+      if (!cid) return json(res, 200, { items: [], name: "" });
+
+      const c = await fetchJson(
+        `${TMDB}/collection/${cid}?api_key=${TMDB_KEY}&language=${TMDB_LANG}`,
+        { ttl: CATALOG_TTL },
+      );
+      const items = (c?.parts || [])
+        .filter((x) => !x.adult)
+        .sort((a, b) => String(a.release_date || "").localeCompare(String(b.release_date || "")))
+        .map((x) => tmdbToItem(x, "movie"))
+        .filter(Boolean)
+        .slice(0, 20);
+
+      remember(items);
+      return json(res, 200, { name: c?.name || "", items: items.map(publicItem) }, "public, max-age=86400, stale-while-revalidate=604800");
+    }
+
+    if (p === "/api/videos") {
+      const id = url.searchParams.get("id") || "";
+      const type = url.searchParams.get("type") || "movie";
+      const target = await resolveTmdbId(id, type);
+      if (!target) return json(res, 200, { key: "" });
+
+      for (const lang of [TMDB_LANG, "en-US"]) {
+        const data = await fetchJson(
+          `${TMDB}/${target.media}/${target.tmdb}/videos?api_key=${TMDB_KEY}&language=${lang}`,
+          { ttl: META_TTL },
+        );
+        const list = (data?.results || []).filter((v) => v.site === "YouTube");
+        const trailer =
+          list.find((v) => v.type === "Trailer" && v.official) ||
+          list.find((v) => v.type === "Trailer") ||
+          list[0];
+        if (trailer) {
+          return json(res, 200, { key: trailer.key, name: trailer.name || "", site: trailer.site }, "public, max-age=86400");
+        }
+      }
+      return json(res, 200, { key: "" }, "public, max-age=3600");
+    }
+
+    if (p === "/api/watch") {
+      const id = url.searchParams.get("id") || "";
+      const type = url.searchParams.get("type") || "movie";
+      const region = (url.searchParams.get("region") || "EG").toUpperCase();
+      const target = await resolveTmdbId(id, type);
+      if (!target) return json(res, 200, { region, offers: [] });
+
+      const data = await fetchJson(
+        `${TMDB}/${target.media}/${target.tmdb}/watch/providers?api_key=${TMDB_KEY}`,
+        { ttl: META_TTL },
+      );
+      const r = data?.results?.[region] || null;
+      const map = (arr) =>
+        (arr || []).map((p) => ({
+          name: p.provider_name,
+          logo: p.logo_path ? `${IMG}/w92${p.logo_path}` : "",
+        }));
+
+      return json(
+        res,
+        200,
+        {
+          region,
+          link: r?.link || "",
+          flatrate: map(r?.flatrate),
+          rent: map(r?.rent),
+          buy: map(r?.buy),
+          free: map(r?.free),
+        },
+        "public, max-age=3600, stale-while-revalidate=86400",
+      );
+    }
+
+    if (p === "/api/season") {
+      const id = url.searchParams.get("id") || "";
+      const season = Math.min(100, Math.max(1, Math.floor(Number(url.searchParams.get("season") || 1) || 1)));
+      const target = await resolveTmdbId(id, "series");
+      if (!target) return json(res, 200, { seasons: 1, episodes: [] });
+
+      const info = await fetchJson(
+        `${TMDB}/tv/${target.tmdb}?api_key=${TMDB_KEY}&language=${TMDB_LANG}`,
+        { ttl: META_TTL },
+      );
+      const data = await fetchJson(
+        `${TMDB}/tv/${target.tmdb}/season/${season}?api_key=${TMDB_KEY}&language=${TMDB_LANG}`,
+        { ttl: META_TTL },
+      );
+      const episodes = (data?.episodes || []).map((e) => ({
+        number: e.episode_number,
+        name: e.name || "",
+        overview: e.overview || "",
+        still: e.still_path ? `${IMG}/w300${e.still_path}` : "",
+        air: e.air_date || "",
+        runtime: e.runtime || null,
+        rating: e.vote_average || null,
+      }));
+
+      return json(
+        res,
+        200,
+        { seasons: info?.number_of_seasons || 1, season, episodes },
+        "public, max-age=3600, stale-while-revalidate=86400",
+      );
+    }
+
+    if (p === "/api/person") {
+      const id = url.searchParams.get("id") || "";
+      if (!/^\d+$/.test(id)) return json(res, 200, { person: null });
+      const d = await fetchJson(
+        `${TMDB}/person/${id}?api_key=${TMDB_KEY}&language=${TMDB_LANG}&append_to_response=combined_credits`,
+        { ttl: META_TTL },
+      );
+      if (!d) return json(res, 200, { person: null });
+
+      const credits = (d.combined_credits?.cast || [])
+        .filter((c) => c.poster_path && (c.media_type === "movie" || c.media_type === "tv"))
+        .filter((c) => !(c.genre_ids || []).some((g) => g === 10767 || g === 10763 || g === 10764))
+        .sort((a, b) => (b.popularity || 0) - (a.popularity || 0))
+        .slice(0, 30)
+        .map((c) => ({
+          id: String(c.id),
+          type: c.media_type === "tv" ? "series" : "movie",
+          name: c.title || c.name || "",
+          poster: `${IMG}/w342${c.poster_path}`,
+          year: String(c.release_date || c.first_air_date || "").slice(0, 4),
+          character: c.character || "",
+        }));
+
+      return json(
+        res,
+        200,
+        {
+          person: {
+            id,
+            name: d.name || "",
+            photo: d.profile_path ? `${IMG}/w342${d.profile_path}` : "",
+            biography: d.biography || "",
+            birthday: d.birthday || "",
+            place: d.place_of_birth || "",
+            known: d.known_for_department || "",
+            credits,
+          },
+        },
+        "public, max-age=3600, stale-while-revalidate=86400",
+      );
+    }
+
+    if (p === "/api/recommend") {
+      const ids = String(url.searchParams.get("ids") || "").split(",").filter(Boolean).slice(0, 5);
+      const exclude = new Set(String(url.searchParams.get("exclude") || "").split(","));
+      const type = url.searchParams.get("type") || "movie";
+
+      const buckets = [];
+      for (const id of ids) {
+        const target = await resolveTmdbId(id, type);
+        if (!target) continue;
+        const d = await fetchJson(
+          `${TMDB}/${target.media}/${target.tmdb}/recommendations?api_key=${TMDB_KEY}&language=${TMDB_LANG}&page=1`,
+          { ttl: META_TTL },
+        );
+        for (const r of d?.results || []) {
+          const item = tmdbToItem(r, target.media);
+          if (item && !exclude.has(item.id)) buckets.push(item);
+        }
+      }
+
+      const seen = new Set();
+      const items = [];
+      for (const it of buckets) {
+        if (seen.has(it.id)) continue;
+        seen.add(it.id);
+        items.push(it);
+      }
+      items.sort((a, b) => Number(b.imdbRating || 0) - Number(a.imdbRating || 0));
+      remember(items);
+
+      return json(res, 200, { items: items.slice(0, 18).map(publicItem) }, "public, max-age=1800, stale-while-revalidate=86400");
+    }
+
+    if (p === "/api/calendar") {
+      const ids = String(url.searchParams.get("ids") || "").split(",").filter(Boolean).slice(0, 40);
+      const out = [];
+
+      for (const id of ids) {
+        const target = await resolveTmdbId(id, "series");
+        if (!target) continue;
+        const d = await fetchJson(
+          `${TMDB}/tv/${target.tmdb}?api_key=${TMDB_KEY}&language=${TMDB_LANG}`,
+          { ttl: META_TTL },
+        );
+        const ne = d?.next_episode_to_air;
+        if (!d || !ne) continue;
+        out.push({
+          id: String(target.tmdb),
+          name: d.name || "",
+          poster: d.poster_path ? `${IMG}/w342${d.poster_path}` : "",
+          season: ne.season_number,
+          episode: ne.episode_number,
+          episodeName: ne.name || "",
+          air: ne.air_date || "",
+        });
+      }
+
+      out.sort((a, b) => String(a.air).localeCompare(String(b.air)));
+      return json(res, 200, { items: out }, "public, max-age=1800, stale-while-revalidate=86400");
+    }
+
+    if (p === "/api/intro") {
+      const mal = url.searchParams.get("mal") || "";
+      const ep = url.searchParams.get("ep") || "1";
+      const len = url.searchParams.get("len") || "";
+
+      if (/^\d+$/.test(mal)) {
+        const qs = new URLSearchParams();
+        qs.append("types", "op");
+        qs.append("types", "ed");
+        if (len) qs.set("episodeLength", len);
+        const d = await fetchJson(
+          `https://api.aniskip.com/v2/skip-times/${encodeURIComponent(mal)}/${encodeURIComponent(ep)}?${qs}`,
+          { ttl: META_TTL },
+        );
+        const find = (t) => (d?.results || []).find((r) => r.skipType === t);
+        const op = find("op");
+        const ed = find("ed");
+        return json(res, 200, {
+          skip: op ? { start: op.interval.startTime, end: op.interval.endTime } : null,
+          credits: ed ? { start: ed.interval.startTime, end: ed.interval.endTime } : null,
+        }, "public, max-age=86400");
+      }
+
+      // IntroDB: free, keyless timestamps for movies and TV (intro/recap/outro).
+      const id = url.searchParams.get("id") || "";
+      const type = url.searchParams.get("type") || "movie";
+      if (!id) return json(res, 200, { segments: null });
+
+      let imdb = /^tt\d+$/i.test(id) ? id : "";
+      if (!imdb && /^\d+$/.test(id)) imdb = await imdbFromTmdb(id, type).catch(() => "");
+      if (!imdb) return json(res, 200, { segments: null });
+
+      const qs = new URLSearchParams({ imdb_id: imdb });
+      if (type === "movie") qs.set("is_movie", "true");
+      else {
+        qs.set("season", String(Number(url.searchParams.get("s")) || 1));
+        qs.set("episode", String(Number(url.searchParams.get("e")) || 1));
+      }
+
+      const d = await fetchJson(`https://api.introdb.app/segments?${qs}`, { ttl: META_TTL });
+      const seg = (x) => (x && Number.isFinite(Number(x.start_sec)) ? { start: Number(x.start_sec), end: Number(x.end_sec) } : null);
+      return json(res, 200, {
+        segments: { intro: seg(d?.intro), recap: seg(d?.recap), outro: seg(d?.outro), postCredits: seg(d?.post_credits) },
+        source: "introdb",
+      }, "public, max-age=21600");
+    }
+
+    if (p === "/share") {
+      const q = url.searchParams.get("text") || url.searchParams.get("url") || url.searchParams.get("title") || "";
+      res.writeHead(302, { Location: `/#/search?q=${encodeURIComponent(q)}` });
+      return res.end();
+    }
+
+    if (p === "/api/summarize" && req.method === "POST") {
+      const body = await readBody(req);
+      const text = String(body.text || "").slice(0, 4000);
+      if (!text) return json(res, 400, { error: "empty" });
+
+      const key = "sum:" + crypto.createHash("sha1").update(text).digest("hex");
+      const hit = cache.get(key);
+      if (hit && Date.now() - hit.at < 24 * 3600 * 1000) return json(res, 200, hit.data);
+
+      const out = await nvChat(
+        [
+          { role: "system", content: "Summarize the title description in two short, clear sentences." },
+          { role: "user", content: text },
+        ],
+        { maxTokens: 900, temperature: 0.3 },
+      );
+
+      const data = {
+        summary: out ? out.trim() : localSummary(text),
+        source: out ? "nvidia" : "local",
+      };
+      if (data.summary) cache.set(key, { at: Date.now(), data });
+      return json(res, 200, data);
+    }
+
+    if (p === "/api/health") {
+      return json(res, 200, { ok: true, uptime: Math.round(process.uptime()), node: process.version, searchIndex: searchIndex.length, searchIndexAt, searchIndexBuilding: !!searchIndexBuild }, "no-store");
+    }
+
+    if (p === "/api/net") {
+      const port = Number(process.env.PORT) || 4321;
+      const all = Object.entries(os.networkInterfaces()).flatMap(([name, list]) =>
+        (list || [])
+          .filter((i) => i.family === "IPv4" && !i.internal)
+          .map((i) => ({ name, address: i.address })),
+      );
+      const virtual = (n) => /vEthernet|VMware|VirtualBox|Hyper-V|Loopback|Bluetooth|Docker/i.test(n);
+      const rank = (n) => (/wi-?fi|wlan|ethernet/i.test(n) ? 0 : /tailscale/i.test(n) ? 2 : 1);
+      const list = [...all].sort((a, b) => {
+        const va = virtual(a.name) ? 1 : 0;
+        const vb = virtual(b.name) ? 1 : 0;
+        return va - vb || rank(a.name) - rank(b.name);
+      });
+      return json(res, 200, { port, addrs: list.map((i) => i.address), ifaces: list });
+    }
+
+    if (p === "/api/time") {
+      return json(res, 200, { now: Date.now() }, "no-store");
+    }
+
+    if (p === "/api/sync") {
+      let code = String(url.searchParams.get("code") || "");
+      let body = null;
+      if (req.method === "POST") {
+        body = await readBody(req, 512 * 1024);
+        if (!code) code = String(body?.code || "");
+      }
+      if (!SYNC_CODE_RE.test(code)) return json(res, 400, { error: "invalid code" });
+
+      if (req.method === "GET") {
+        const doc = await syncRead(code);
+        return json(res, 200, doc ? { data: doc.data, updatedAt: doc.updatedAt } : { data: null }, "no-store");
+      }
+
+      if (req.method === "POST") {
+        const raw = body?.data && typeof body.data === "object" ? body.data : {};
+        const data = {
+          progress: raw.progress && typeof raw.progress === "object" ? raw.progress : {},
+          list: raw.list && typeof raw.list === "object" ? raw.list : {},
+          recent: Array.isArray(raw.recent) ? raw.recent.slice(0, 12) : [],
+        };
+        if (Buffer.byteLength(JSON.stringify(data)) > 512 * 1024) {
+          return json(res, 413, { error: "too large" });
+        }
+        const doc = { data, updatedAt: Date.now() };
+        try {
+          await syncWrite(code, doc);
+        } catch (err) {
+          return json(res, err?.status === 507 ? 507 : 500, { error: err?.status === 507 ? "sync limit" : "write failed" });
+        }
+        return json(res, 200, { ok: true, updatedAt: doc.updatedAt });
+      }
+
+      return json(res, 405, { error: "method" });
+    }
+
+    if (p === "/api/resolve" && req.method === "POST") {
+      if (!guardBusy(res, "resolve", 12)) return json(res, 429, { error: "busy" });
+      const payload = await readBody(req);
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) return json(res, 400, { error: "bad body" });
+      const id = String(payload.id || "").slice(0, 600);
+      const typeRaw = String(payload.type || "movie").slice(0, 20).toLowerCase();
+      if (!["movie", "series", "anime", "tv"].includes(typeRaw)) return json(res, 400, { error: "bad type" });
+      const type = typeRaw === "tv" ? "series" : typeRaw;
+      if (!id) return json(res, 400, { error: "missing id" });
+      const season = payload.season == null ? null : Number(payload.season);
+      const episode = payload.episode == null ? null : Number(payload.episode);
+      if (season != null && (!Number.isInteger(season) || season < 0 || season > 1000)) return json(res, 400, { error: "bad season" });
+      if (episode != null && (!Number.isInteger(episode) || episode < 0 || episode > 1000)) return json(res, 400, { error: "bad episode" });
+      const known = itemIndex.get(id);
+      return json(res, 200, await resolveStreams({
+        id, type,
+        season,
+        episode,
+        anime: !!payload.anime,
+        title: String(payload.name || payload.title || known?.name || "").slice(0, 300),
+      }));
+    }
+
+    if (p === "/api/embeds") {
+      const rawId = url.searchParams.get("id") || "";
+      const type = url.searchParams.get("type") || "movie";
+      const imdb = await imdbFromTmdb(rawId, type);
+      return json(res, 200, {
+        imdb,
+        embeds: buildEmbeds(imdb, type, Number(url.searchParams.get("s") || 1), Number(url.searchParams.get("e") || 1)),
+      });
+    }
+
+    if (p === "/api/subs") {
+      const id = url.searchParams.get("id") || "";
+      const type = url.searchParams.get("type") || "movie";
+      const season = url.searchParams.get("s");
+      const episode = url.searchParams.get("e");
+      const lang = url.searchParams.get("lang") || "ar";
+      const subtitles = await searchSubtitles({ id, type, season, episode, lang });
+      return json(res, 200, {
+        subtitles,
+        providers: { wyzie: !!WYZIE_KEY, opensubtitles: !!OPENSUBS_KEY, moviebox: true, opensubtitlesV3: true, yify: true },
+      });
+    }
+
+    if (p === "/api/subs/yify") {
+      const token = url.searchParams.get("t") || "";
+      const hit = yifyTrackStore.get(token);
+      if (!hit || Date.now() - hit.at > 6 * 3600 * 1000) return json(res, 404, { error: "expired" });
+      res.writeHead(200, {
+        "Content-Type": "text/vtt; charset=utf-8",
+        "Cache-Control": "public, max-age=3600",
+      });
+      return res.end(srtToVtt(hit.srt));
+    }
+
+    if (p === "/api/subs.vtt") {
+      const src = url.searchParams.get("u") || "";
+      if (!src) return json(res, 400, { error: "missing u" });
+      let target;
+      try { target = new URL(src); } catch { return json(res, 400, { error: "bad url" }); }
+      if (!/^https?:$/.test(target.protocol) || isPrivateHost(target.hostname)) {
+        return json(res, 400, { error: "blocked" });
+      }
+      const text = await fetchSubtitleText(src);
+      if (!text) return json(res, 502, { error: "subtitle fetch failed" });
+      res.writeHead(200, {
+        "Content-Type": "text/vtt; charset=utf-8",
+        "Cache-Control": "public, max-age=3600",
+      });
+      return res.end(srtToVtt(text));
+    }
+
+    if (p === "/api/cenima/status") {
+      const status = await runCenima(["status"], 20000);
+      return json(res, 200, {
+        available: !!status?.ok,
+        python: CENIMA_PY ? path.basename(CENIMA_PY) : null,
+        version: status?.version || null,
+        error: status?.error || null,
+      });
+    }
+
+    if (p === "/api/cenima/search") {
+      const q = url.searchParams.get("q") || "";
+      if (!q) return json(res, 400, { error: "missing q" });
+      const result = await runCenima(["search", "--query", q]);
+      return json(res, 200, result || { ok: false, error: "bridge unavailable" });
+    }
+
+    if (p === "/api/resolve/stream") {
+      const id = String(url.searchParams.get("id") || "");
+      const type = String(url.searchParams.get("type") || "movie");
+      const season = url.searchParams.get("s") ? Number(url.searchParams.get("s")) : null;
+      const episode = url.searchParams.get("e") ? Number(url.searchParams.get("e")) : null;
+      const anime = url.searchParams.get("anime") === "1";
+      const title = String(url.searchParams.get("name") || url.searchParams.get("title") || itemIndex.get(id)?.name || "");
+      if (!id) return json(res, 400, { error: "missing id" });
+
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      res.write("retry: 5000\n\n");
+
+      let closed = false;
+      req.on("close", () => { closed = true; });
+      const emit = (event, data) => {
+        if (closed) return;
+        try { res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); } catch { closed = true; }
+      };
+
+      const kind = (anime || type === "anime") ? "anime" : type === "movie" ? "movie" : "series";
+      const cached = streamCacheGet({ id, type, season, episode, anime });
+      emit("start", { total: (PROVIDERS[kind] || []).length, cached: !!cached });
+
+      if (cached) {
+        emit("streams", { streams: cached });
+        emit("done", {});
+        return res.end();
+      }
+
+      if (streamIsNegative({ id, type, season, episode, anime })) {
+        emit("done", {});
+        return res.end();
+      }
+
+      // A hover-prefetch may already be resolving this exact title.
+      const pending = inflightStreams.get(streamKey({ id, type, season, episode, anime }));
+      if (pending) {
+        try {
+          const result = await pending;
+          if (result?.streams?.length) emit("streams", { streams: result.streams });
+        } catch {}
+        emit("done", {});
+        return res.end();
+      }
+
+      const fresh = [];
+      try {
+        await runProviders({
+          id, type, season, episode, anime, title,
+          onBatch: (batch, all) => {
+            fresh.length = 0;
+            fresh.push(...all);
+            emit("streams", { streams: batch });
+          },
+        });
+      } catch {}
+      streamCacheSet({ id, type, season, episode, anime }, fresh);
+
+      emit("done", {});
+      return res.end();
+    }
+
+    if (p === "/api/stream") {
+      const src = url.searchParams.get("u");
+      if (!src) return json(res, 400, { error: "missing u" });
+      return proxyStream(req, res, src);
+    }
+
+    /* ---------------- parties ---------------- */
+
+    if (p === "/api/party" && req.method === "POST") {
+      const b = await readBody(req);
+      const code = newCode();
+      const party = {
+        code,
+        createdAt: Date.now(),
+        title: String(b.title || "Watch party"),
+        itemId: String(b.id || ""),
+        type: String(b.type || "movie"),
+        season: b.season ?? null,
+        episode: b.episode ?? null,
+        state: { playing: false, time: 0, at: Date.now(), by: "" },
+        source: null,
+        hostCid: null,
+        control: "all",
+        clients: new Set(),
+        members: new Map(),
+        rate: new Map(),
+        chat: [],
+      };
+      if (parties.size > 100) return json(res, 429, { error: "too many rooms" });
+      parties.set(code, party);
+      return json(res, 200, { code, party: partySnapshot(party) });
+    }
+
+    const mParty = p.match(/^\/api\/party\/([A-Z0-9]{6})(\/events|\/state|\/chat|\/source|\/control)?$/);
+    if (mParty) {
+      const party = parties.get(mParty[1]);
+      if (!party) return json(res, 404, { error: "no party" });
+      const action = mParty[2] || "";
+
+      if (action === "" && req.method === "GET") {
+        return json(res, 200, { party: partySnapshot(party), chat: party.chat.slice(-50) });
+      }
+
+      if (action === "/events") {
+        const name = (url.searchParams.get("name") || "Guest").slice(0, 24);
+        const cid = url.searchParams.get("cid") || crypto.randomUUID();
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        });
+        res.write(`retry: 3000\n\n`);
+        party.clients.add(res);
+        party.members.set(cid, { name, at: Date.now() });
+        if (!party.hostCid) party.hostCid = cid;
+
+        res.write(`event: hello\ndata: ${JSON.stringify({
+          cid,
+          host: cid === party.hostCid,
+          now: Date.now(),
+          party: partySnapshot(party),
+          chat: party.chat.slice(-50),
+        })}\n\n`);
+        partySend(party, "presence", { members: party.members.size });
+
+        req.on("close", () => {
+          party.clients.delete(res);
+          party.members.delete(cid);
+          if (party.hostCid === cid) {
+            const next = party.members.keys().next();
+            party.hostCid = next.done ? null : next.value;
+            partySend(party, "host", { hostCid: party.hostCid });
+          }
+          partySend(party, "presence", { members: party.members.size });
+        });
+        return;
+      }
+
+      if (action === "/state" && req.method === "POST") {
+        const b = await readBody(req);
+        if (party.control === "host" && (!b.cid || b.cid !== party.hostCid)) {
+          return json(res, 403, { error: "host only" });
+        }
+        party.state = {
+          playing: !!b.playing,
+          time: Number(b.time) || 0,
+          at: Date.now(),
+          by: String(b.by || "").slice(0, 24),
+          byCid: String(b.byCid || "").slice(0, 40),
+        };
+        partySend(party, "state", { ...party.state, now: Date.now() });
+        return json(res, 200, { ok: true, state: party.state });
+      }
+
+      if (action === "/source" && req.method === "POST") {
+        const b = await readBody(req);
+        if (party.control === "host" && party.hostCid && (!b.byCid || b.byCid !== party.hostCid)) {
+          return json(res, 403, { error: "host only" });
+        }
+        if (!b.url) return json(res, 400, { error: "empty" });
+        party.source = {
+          url: String(b.url).slice(0, 2000),
+          ref: String(b.ref || "").slice(0, 600),
+          provider: String(b.provider || "").slice(0, 40),
+          quality: String(b.quality || "").slice(0, 12),
+          type: String(b.type || "mp4").slice(0, 8),
+          by: String(b.by || "").slice(0, 24),
+          byCid: String(b.byCid || "").slice(0, 40),
+          at: Date.now(),
+        };
+        partySend(party, "source", party.source);
+        return json(res, 200, { ok: true });
+      }
+
+      if (action === "/control" && req.method === "POST") {
+        const b = await readBody(req);
+        if (party.hostCid && (!b.cid || b.cid !== party.hostCid)) {
+          return json(res, 403, { error: "host only" });
+        }
+        party.control = b.mode === "host" ? "host" : "all";
+        partySend(party, "control", { control: party.control });
+        return json(res, 200, { ok: true, control: party.control });
+      }
+
+      if (action === "/chat" && req.method === "POST") {
+        const b = await readBody(req);
+        const text = String(b.text || "").slice(0, 400).trim();
+        if (!text) return json(res, 400, { error: "empty" });
+
+        const who = String(b.cid || b.name || "anon");
+        const now = Date.now();
+        const recent = (party.rate.get(who) || []).filter((t) => now - t < 5000);
+        if (recent.length >= 6) return json(res, 429, { error: "slow down" });
+        recent.push(now);
+        party.rate.set(who, recent);
+
+        const msg = { id: crypto.randomUUID(), name: String(b.name || "Guest").slice(0, 24), text, at: Date.now() };
+        party.chat.push(msg);
+        if (party.chat.length > 200) party.chat.shift();
+        partySend(party, "chat", msg);
+        return json(res, 200, { ok: true });
+      }
+    }
+
+    if (p.startsWith("/api/")) return json(res, 404, { error: "no route" });
+    if (p === "/sitemap.xml") {
+      const proto = req.socket.encrypted ? "https" : "http";
+      const host = String(req.headers.host || `localhost:${PORT}`).replace(/[^a-z0-9.:\-[\]]/gi, "");
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url><loc>${proto}://${host}/</loc><changefreq>daily</changefreq><priority>1.0</priority></url>\n</urlset>\n`;
+      res.writeHead(200, { "Content-Type": "application/xml; charset=utf-8", "Cache-Control": "public, max-age=3600" });
+      return res.end(xml);
+    }
+
+    let pathname = p;
+    try { pathname = decodeURIComponent(p); } catch { return json(res, 400, { error: "bad path" }); }
+    return serveStatic(res, pathname);
+  } catch (err) {
+    const status = Number(err?.status) || 500;
+    if (status >= 500) console.error("[server]", err);
+    if (!res.headersSent) json(res, status, { error: status === 413 ? "too large" : status === 400 ? "bad request" : "internal" });
+    else res.end();
+  }
+});
+
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+
+const HOST = process.env.HOST || "0.0.0.0";
+
+server.listen(PORT, HOST, () => {
+  const ifaces = Object.entries(os.networkInterfaces()).flatMap(([name, list]) =>
+    (list || []).filter((i) => i.family === "IPv4" && !i.internal).map((i) => ({ name, address: i.address })),
+  );
+  const lan = (ifaces.find((i) => /wi-?fi|wlan|ethernet/i.test(i.name) && !/vEthernet|VMware|VirtualBox|Hyper-V/i.test(i.name)) || ifaces[0])?.address;
+
+  console.log(`\n  ABYSS  ·  http://localhost:${PORT}${lan && HOST !== "127.0.0.1" ? `  ·  LAN http://${lan}:${PORT}` : ""}`);
+  console.log(`  listen: ${HOST}${HOST === "127.0.0.1" ? " (local only — set HOST=0.0.0.0 for watch parties)" : ""}`);
+  console.log(`  NVIDIA smart search: ${NV_KEY ? "on" : "off (set NVIDIA_API_KEY)"}`);
+  console.log(`  TMDB cast: ${TMDB_KEY ? "on" : "off"}`);
+  console.log(`  cenima bridge: ${CENIMA_PY ? path.basename(CENIMA_PY) : "off"}`);
+  console.log(`  EgyDead (Cloudflare): ${egydeadCookie() ? "cookie ready" : "refreshing in background"}\n`);
+
+  // Warm the most-visited rows so the first visit is cache-hot.
+  setTimeout(() => {
+    Promise.allSettled([
+      browseGroup("world", 0),
+      browseGroup("anime", 0),
+      browseGroup("movie", 0),
+    ]);
+    try { ensureSuggestDocs(); } catch {}
+  }, 300).unref?.();
+
+  // Refresh the upstream store snapshots in the background, then rebuild the
+  // index so newly added provider titles become searchable without a redeploy.
+  const refreshStores = () => {
+    refreshStoreSnapshots()
+      .then(async (n) => {
+        if (!n) return;
+        console.log(`[store] refreshed ${n} snapshots`);
+        searchIndexAt = 0;
+        await buildSearchIndex().catch(() => {});
+      })
+      .catch(() => {});
+  };
+  setTimeout(refreshStores, 5 * 60 * 1000).unref?.();
+  setInterval(refreshStores, 6 * 3600 * 1000).unref?.();
+
+  // Build the full native/world search index in the background; search falls
+  // back to per-row fetching until it is ready.
+  if (!searchIndex.length || Date.now() - searchIndexAt > 6 * 3600 * 1000) {
+    setTimeout(() => {
+      buildSearchIndex()
+        .then(() => console.log(`[search] index: ${searchIndex.length} items`))
+        .catch(() => {});
+    }, 1200).unref?.();
+  }
+
+  // Solve EgyDead's Cloudflare challenge once at startup, off the request path.
+  if (!egydeadCookie()) setTimeout(() => { refreshEgydeadCookie().catch(() => {}); }, 800).unref?.();
+});
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,14 @@
+node_modules
+.venv
+.env
+.env.*
+.git
+.gitignore
+data/*
+!data/manga-index.json
+*.log
+.taste-skill
+Dockerfile
+.dockerignore
+DEPLOY.md
+README.md

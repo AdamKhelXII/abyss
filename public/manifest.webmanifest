@@ -1,0 +1,47 @@
+{
+  "name": "ABYSS — anime, movies and series",
+  "short_name": "ABYSS",
+  "description": "A cinematic catalog for anime, movies and series, with smart search, watch parties and a built-in novel reader.",
+  "id": "/",
+  "lang": "en",
+  "dir": "ltr",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone"],
+  "orientation": "any",
+  "categories": ["entertainment", "video"],
+  "background_color": "#07090b",
+  "theme_color": "#07090b",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    { "name": "Search", "short_name": "Search", "url": "/#/search" },
+    { "name": "My list", "short_name": "My list", "url": "/#/history" },
+    { "name": "Calendar", "short_name": "Calendar", "url": "/#/calendar" }
+  ],
+  "share_target": {
+    "action": "/share",
+    "method": "GET",
+    "enctype": "application/x-www-form-urlencoded",
+    "params": { "title": "title", "text": "text", "url": "url" }
+  }
+}

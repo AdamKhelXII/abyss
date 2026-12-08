@@ -1,0 +1,10 @@
+.venv/
+node_modules/
+.env
+*.log
+.taste-skill/
+__pycache__/
+data/chrome-profile/
+data/egydead.cookie
+data/egydead.ua
+data/.chrome.lock

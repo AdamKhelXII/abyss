@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: abyss
+    runtime: node
+    plan: free
+    buildCommand: "node --version"
+    startCommand: "node server.mjs"
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: TMDB_API_KEY
+        sync: false
+      - key: TMDB_LANG
+        value: ar-SA
+      - key: NVIDIA_API_KEY
+        sync: false
+      - key: NVIDIA_CHAT_MODEL
+        value: nvidia/nemotron-3-ultra-550b-a55b
+      - key: NVIDIA_EMBED_MODEL
+        value: nvidia/nemotron-3.5-embed-8b
+      - key: WYZIE_API_KEY
+        sync: false
