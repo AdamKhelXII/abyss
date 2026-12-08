@@ -525,7 +525,9 @@ async function localRowItems(rowId) {
 
 async function catalogPage(type, id, skip = 0) {
   const local = await localRowItems(id);
-  if (local) return local.slice(skip, skip + PAGE);
+  // On hosts where the local snapshot is absent, fall through to the
+  // data-branch JSON instead of treating an empty local list as authoritative.
+  if (local && local.length) return local.slice(skip, skip + PAGE);
   const base = `${NUVIO}/addon/catalog/${type}/${id}`;
   const url = skip > 0 ? `${base}/skip=${skip}.json` : `${base}.json`;
   const data = await fetchJson(url);
