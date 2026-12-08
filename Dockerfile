@@ -25,6 +25,7 @@ COPY public ./public
 COPY tools ./tools
 COPY docker-entrypoint.sh ./
 COPY data/manga-index.json ./data/manga-index.json
+COPY data/nuvio-store ./data/nuvio-store
 
 RUN chmod +x docker-entrypoint.sh \
   && mkdir -p /app/data

@@ -1184,7 +1184,7 @@ async function buildSearchIndex() {
     const jobs = rows.map((row) => async () => {
       // Local store rows are indexed in full (they hold thousands of titles).
       const local = await localRowItems(row.id);
-      if (local) {
+      if (local && local.length) {
         for (let i = 0; i < local.length; i += PAGE) addList(local.slice(i, i + PAGE), row);
         return;
       }
@@ -5383,8 +5383,8 @@ server.listen(PORT, HOST, () => {
       })
       .catch(() => {});
   };
-  setTimeout(refreshStores, 5 * 60 * 1000).unref?.();
-  setInterval(refreshStores, 6 * 3600 * 1000).unref?.();
+  setTimeout(refreshStores, 30 * 60 * 1000).unref?.();
+  setInterval(refreshStores, 12 * 3600 * 1000).unref?.();
 
   // Build the full native/world search index in the background; search falls
   // back to per-row fetching until it is ready.
@@ -5393,7 +5393,7 @@ server.listen(PORT, HOST, () => {
       buildSearchIndex()
         .then(() => console.log(`[search] index: ${searchIndex.length} items`))
         .catch(() => {});
-    }, 1200).unref?.();
+    }, 45000).unref?.();
   }
 
   // Warm the Manga Lek Chrome helper off the request path.

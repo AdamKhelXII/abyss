@@ -6,6 +6,8 @@ node_modules
 .gitignore
 data/*
 !data/manga-index.json
+!data/nuvio-store
+!data/nuvio-store/**
 *.log
 .taste-skill
 Dockerfile
