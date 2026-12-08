@@ -179,3 +179,23 @@ Set the keys in the dashboard (the `render.yaml` marks them `sync: false`).
 
 `GET /api/health` returns `{ ok, uptime, node }` — use it for Render, systemd or
 an uptime monitor.
+
+## Moving the folio.dynv6.net domain to ABYSS (Northflank)
+
+The DNS name is a CNAME to Northflank:
+
+`www.folio.dynv6.net` → `www.folio.dynv6.net.looe-tbxg.dns.northflank.app`
+
+Deploy ABYSS as the replacement service:
+
+1. Open <https://app.northflank.com>, project **looe-tbxg**.
+2. Create a **Service → Build from Git** using `https://github.com/AdamKhelXII/abyss`, branch `main`, Dockerfile build.
+3. Port **8080**, health check `/api/health`, one instance.
+4. Add env vars: `TMDB_API_KEY`, optional `NVIDIA_API_KEY`, `TMDB_LANG=en-US`, `PORT=8080`.
+5. Deploy and wait for `https://<service>.northflank.app/api/health` → `{"ok":true}`.
+6. In the old Folio service, remove the custom domain `www.folio.dynv6.net`.
+7. In the new ABYSS service, add the custom domain `www.folio.dynv6.net`.
+8. Delete the old Folio service after the domain resolves to ABYSS.
+9. Keep the dynv6 DNS record as-is; it already points at Northflank.
+
+The ABYSS Dockerfile installs Python 3, `requests` and `beautifulsoup4`, so the native reader works in production.
