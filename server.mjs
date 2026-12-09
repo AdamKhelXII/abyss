@@ -286,7 +286,7 @@ const PROVIDERS = {
   // Arabic-first: EgyDead (egydead.ca API) and EgyBest (egybesttv.net) only.
   // Both are tested end-to-end and cover the largest Arabic film libraries.
   movie: ["egydead", "egybest"],
-  series: ["egydead"],
+  series: ["egydead", "egybest"],
   anime: ["anicli"],
 };
 for (const k of Object.keys(PROVIDERS)) PROVIDERS[k] = [...new Set(PROVIDERS[k])];

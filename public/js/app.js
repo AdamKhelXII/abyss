@@ -2007,8 +2007,15 @@ async function viewWatch(id, params) {
     es.close();
     if (!streams.length) {
       const p = document.getElementById("player");
-      if (p) p.innerHTML = `<div class="player__empty"><strong>No sources</strong><span>Try another title or check back soon.</span></div>`;
-      hint.textContent = "There are no sources available for this title.";
+      const seriesView = type === "series" || type === "anime";
+      if (p) {
+        p.innerHTML = seriesView
+          ? `<div class="player__empty"><strong>Episode not available</strong><span>This episode isn't on EgyDead or EgyBest. Try another season or episode.</span></div>`
+          : `<div class="player__empty"><strong>Film not available</strong><span>This film isn't on EgyDead or EgyBest yet.</span></div>`;
+      }
+      hint.textContent = seriesView
+        ? "No stream for this episode — try another season or episode."
+        : "No stream for this film on EgyDead/EgyBest.";
       return;
     }
     render(!started, !started);

@@ -31,11 +31,12 @@ function normalize(value) {
 
 function decodeEntities(value) {
   return String(value || "")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, num) => String.fromCodePoint(Number(num)))
     .replace(/&amp;/g, "&")
-    .replace(/&#0?39;/g, "'")
     .replace(/&quot;/g, '"')
-    .replace(/&#8211;/g, "–")
-    .replace(/&#8217;/g, "'");
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">");
 }
 
 function decodeSlug(id) {
@@ -67,40 +68,65 @@ async function fetchText(url, referer) {
   }
 }
 
+const metaCache = new Map();
+
 async function tmdbMeta(id, mediaType) {
   const clean = String(id || "").replace(/^(?:tmdb:|egybest:)/i, "").trim();
+  const key = `${mediaType}|${clean}`;
+  const cached = metaCache.get(key);
+  if (cached && Date.now() - cached.at < 30 * 60 * 1000) return cached.meta;
+  const collect = (data) => ({
+    title: data?.title || data?.name || "",
+    original: data?.original_title || data?.original_name || "",
+    arTitle: "",
+    arOriginal: "",
+    year: String(data?.release_date || data?.first_air_date || "").slice(0, 4),
+  });
+  let meta = null;
   try {
     if (/^tt\d+$/i.test(clean)) {
-      const res = await fetch(
-        `${TMDB}/find/${encodeURIComponent(clean)}?api_key=${TMDB_KEY}&external_source=imdb_id&language=en-US`,
-        { signal: AbortSignal.timeout(15000) },
+      const [en, ar] = await Promise.all(
+        ["en-US", "ar-SA"].map((language) =>
+          fetch(
+            `${TMDB}/find/${encodeURIComponent(clean)}?api_key=${TMDB_KEY}&external_source=imdb_id&language=${language}`,
+            { signal: AbortSignal.timeout(15000) },
+          )
+            .then((res) => res.json())
+            .catch(() => ({})),
+        ),
       );
-      const data = await res.json().catch(() => ({}));
-      const hit = (mediaType === "movie" ? data.movie_results : data.tv_results)?.[0];
+      const hit = (mediaType === "movie" ? en.movie_results : en.tv_results)?.[0];
+      const arHit = (mediaType === "movie" ? ar.movie_results : ar.tv_results)?.[0];
       if (hit) {
-        return {
-          title: hit.title || hit.name || "",
-          original: hit.original_title || hit.original_name || "",
-          year: String(hit.release_date || hit.first_air_date || "").slice(0, 4),
-        };
+        meta = collect(hit);
+        if (arHit) {
+          meta.arTitle = arHit.title || arHit.name || "";
+          meta.arOriginal = arHit.original_title || arHit.original_name || "";
+        }
       }
     }
-    if (/^\d+$/.test(clean)) {
+    if (!meta && /^\d+$/.test(clean)) {
       const kind = mediaType === "movie" ? "movie" : "tv";
-      const res = await fetch(`${TMDB}/${kind}/${clean}?api_key=${TMDB_KEY}&language=en-US`, {
-        signal: AbortSignal.timeout(15000),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (data && (data.title || data.name)) {
-        return {
-          title: data.title || data.name || "",
-          original: data.original_title || data.original_name || "",
-          year: String(data.release_date || data.first_air_date || "").slice(0, 4),
-        };
+      const [en, ar] = await Promise.all(
+        ["en-US", "ar-SA"].map((language) =>
+          fetch(`${TMDB}/${kind}/${clean}?api_key=${TMDB_KEY}&language=${language}`, {
+            signal: AbortSignal.timeout(15000),
+          })
+            .then((res) => res.json())
+            .catch(() => ({})),
+        ),
+      );
+      if (en && (en.title || en.name)) {
+        meta = collect(en);
+        meta.arTitle = ar?.title || ar?.name || "";
+        meta.arOriginal = ar?.original_title || ar?.original_name || "";
       }
     }
   } catch {}
-  return { title: "", original: "", year: "" };
+  if (!meta) meta = { title: "", original: "", arTitle: "", arOriginal: "", year: "" };
+  metaCache.set(key, { at: Date.now(), meta });
+  if (metaCache.size > 200) metaCache.clear();
+  return meta;
 }
 
 function parseSearch(html, base) {
@@ -114,46 +140,69 @@ function parseSearch(html, base) {
   return cards.map((card) => ({ ...card, href: new URL(card.href, base).toString() }));
 }
 
+function parseCardLabel(label) {
+  const cleaned = decodeEntities(label).replace(/\s+/g, " ").trim();
+  const match = cleaned.match(
+    /^(?:مسلسل|انمي|أنمي|برنامج|فيلم)\s+(.*?)(?:\s+الموسم\s+(\d{1,2}))?(?:\s+(\d{1,2}))?\s+الحلقة\s+(\d{1,4})/i,
+  );
+  if (match) {
+    return {
+      show: normalize(match[1]),
+      season: Number(match[2] || match[3] || 1),
+      episode: Number(match[4]),
+    };
+  }
+  return { show: normalize(cleaned), season: 1, episode: 0 };
+}
+
 async function findPage(id, mediaType, season, episode, context = {}) {
-  const direct = decodeSlug(id);
+  const direct = /^egybet_/i.test(String(id)) ? decodeSlug(id) : "";
   if (direct) {
     const url = `${BASE}/${encodeURIComponent(direct).replace(/%2F/g, "/")}/`;
     const html = await fetchText(url);
-    if (html && /loadIframe|postPlayer|<title/i.test(html)) return { url, html, label: direct };
+    if (html && /loadIframe|postPlayer|watch-servers-list/i.test(html)) return { url, html, label: direct };
   }
 
   let meta = await tmdbMeta(id, mediaType);
-  if (!meta.title && context.title) meta = { ...meta, title: String(context.title), original: "" };
+  const metaNames = [...new Set([meta.title, meta.original, meta.arTitle, meta.arOriginal].filter(Boolean))];
+  if (!metaNames.length && context.title) {
+    meta = { ...meta, title: String(context.title), original: "", arTitle: "", arOriginal: "" };
+  }
   const year = meta.year || "";
-  const names = [...new Set([meta.title, meta.original].filter(Boolean))];
+  const names = [...new Set([meta.title, meta.original, meta.arTitle, meta.arOriginal].filter(Boolean))];
   const queries = [];
   for (const name of names) {
     const searchable = name.replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
     const phrase = normalize(name);
     if (!searchable) continue;
-    if (mediaType !== "movie" && episode) queries.push(`${searchable} ${year} الحلقة ${episode}`);
-    if (year) queries.push(`${searchable} ${year}`);
+    if (mediaType !== "movie" && episode) queries.push(`${searchable} الحلقة ${episode}`);
     queries.push(searchable);
+    if (year) queries.push(`${searchable} ${year}`);
     if (phrase) queries.push(phrase);
   }
   const phrases = [];
   for (const name of names) {
     const phrase = normalize(name);
-    if (phrase) phrases.push(year ? `${phrase} ${year}` : phrase);
     if (phrase) phrases.push(phrase);
   }
   let best = null;
   let bestScore = -1;
 
-  for (const query of queries.slice(0, 6)) {
+  for (const query of [...new Set(queries)].slice(0, 12)) {
     const html = await fetchText(`${BASE}/?s=${encodeURIComponent(query)}`);
     if (!html) continue;
     const cards = parseSearch(html, BASE);
+    if (process.env.EGYBEST_DEBUG) log("query", query, html.length, cards.length);
     for (const card of cards) {
       const haystack = normalize(`${card.label} ${decodeURIComponent(card.href)}`);
+      const info = parseCardLabel(card.label);
+      const show = info.show;
       let score = 0;
-      const phrase = phrases.find((value) => haystack.includes(value));
+      const phrase = phrases.find(
+        (value) => show === value || show.startsWith(`${value} `) || value.startsWith(`${show} `),
+      );
       if (!phrase) continue;
+      if (!haystack.includes(phrase)) continue;
       score += phrase.split(" ").length * 20;
       if (year && haystack.includes(year)) score += 20;
       const isSeriesCard = /مسلسل|الحلقة/.test(card.label) || /%d9%85%d8%b3%d9%84%d8%b3%d9%84/i.test(card.href);
@@ -161,8 +210,12 @@ async function findPage(id, mediaType, season, episode, context = {}) {
       if (mediaType === "movie" && /الحلقة/.test(card.label)) score -= 40;
       if (mediaType !== "movie" && isSeriesCard) score += 25;
       if (mediaType !== "movie" && episode) {
-        if (new RegExp(`الحلقة\\s*${episode}(\\s|$)`).test(card.label)) score += 30;
-        else continue;
+        if (info.episode !== Number(episode)) continue;
+        score += 30;
+        if (season) {
+          if (info.season && info.season !== Number(season)) continue;
+          if (!info.season && Number(season) > 1) continue;
+        }
       }
       if (score > bestScore) {
         best = card;
@@ -174,6 +227,7 @@ async function findPage(id, mediaType, season, episode, context = {}) {
   if (!best || bestScore < 40) return null;
   const html = await fetchText(best.href);
   if (!html) return null;
+  if (process.env.EGYBEST_DEBUG) log("page", bestScore, best.label, best.href);
   return { url: best.href, html, label: best.label };
 }
 
@@ -216,8 +270,10 @@ function collectMedia(raw, out) {
     if (BAD_RE.test(url)) continue;
     if (!out.some((item) => item.url === url)) out.push({ url });
   }
-  const blocks = html.match(/eval\(function\(p,a,c,k,e,d\)[\s\S]*?\)\s*\)/g) || [];
-  for (const block of blocks) {
+  const starts = [...html.matchAll(/eval\(function\(p,a,c,k,e,d\)/g)].map((match) => match.index);
+  for (const start of starts) {
+    const end = html.indexOf("</script>", start);
+    const block = html.slice(start, end > start ? end : start + 30000);
     const decoded = unpack(block);
     if (!decoded) continue;
     for (const match of decoded.matchAll(MEDIA_RE)) {
@@ -235,11 +291,7 @@ async function streamsFromEmbed(embedUrl, out, referer) {
 }
 
 async function getStreams(id, mediaType = "movie", season = null, episode = null, context = {}) {
-  // EgyBest's search returns episode pages only for the newest episodes, which
-  // makes series matching unreliable. EgyDead covers series, so keep this
-  // provider for movies.
-  if (mediaType !== "movie") return [];
-  const kind = "movie";
+  const kind = mediaType === "movie" ? "movie" : "series";
   const key = `${id}|${kind}|${season || 0}|${episode || 0}`;
   const hit = memo.get(key);
   if (hit && Date.now() - hit.at < 5 * 60 * 1000) return hit.streams;
@@ -257,32 +309,58 @@ async function getStreams(id, mediaType = "movie", season = null, episode = null
       const url = `${BASE}/watch/?url=${match[1]}`;
       if (!servers.includes(url)) servers.push(url);
     }
+    if (process.env.EGYBEST_DEBUG) log("servers", servers.length, servers.slice(0, 3).join(" | "));
 
     const media = [];
     collectMedia(page.html, media);
 
-    for (const server of servers.slice(0, 6)) {
-      let watchHtml = "";
-      try {
-        const res = await fetch(server, {
-          headers: { "User-Agent": UA, Referer: page.url, Accept: "text/html" },
-          signal: AbortSignal.timeout(15000),
-        });
-        if (res.ok) watchHtml = await res.text();
-      } catch {}
-      if (!watchHtml) continue;
-      const encoded = (watchHtml.match(/let\s+encoded\s*=\s*["']([^"']+)["']/) || [])[1];
+    // The watch link carries the real embed as base64, so decode it directly
+    // instead of loading one intermediate page per server.
+    const embeds = [];
+    const seenEmbeds = new Set();
+    for (const server of servers) {
+      const raw = (server.match(/[?&]url=([^&]+)/) || [])[1];
       let embed = "";
-      if (encoded) {
+      if (raw) {
+        for (const value of [raw, decodeURIComponent(raw)]) {
+          try {
+            const decoded = Buffer.from(value.replace(/%3D/gi, "="), "base64").toString("utf8");
+            if (/^https?:\/\//i.test(decoded)) {
+              embed = decoded;
+              break;
+            }
+          } catch {}
+        }
+      }
+      if (!embed) {
         try {
-          embed = Buffer.from(encoded, "base64").toString("utf8");
+          const res = await fetch(server, {
+            headers: { "User-Agent": UA, Referer: page.url, Accept: "text/html" },
+            signal: AbortSignal.timeout(15000),
+          });
+          if (res.ok) {
+            const watchHtml = await res.text();
+            const encoded = (watchHtml.match(/let\s+encoded\s*=\s*["']([^"']+)["']/) || [])[1];
+            if (encoded) embed = Buffer.from(encoded, "base64").toString("utf8");
+            if (!embed) embed = (watchHtml.match(/<iframe[^>]+src=["']([^"']+)["']/i) || [])[1] || "";
+          }
         } catch {}
       }
-      if (!embed) embed = (watchHtml.match(/<iframe[^>]+src=["']([^"']+)["']/i) || [])[1] || "";
-      if (!embed || !/^https?:/i.test(embed)) continue;
-      await streamsFromEmbed(embed, media, server);
+      if (!embed || !/^https?:/i.test(embed) || seenEmbeds.has(embed)) continue;
+      seenEmbeds.add(embed);
+      embeds.push({ server, embed });
+    }
+
+    const rank = (embed) =>
+      /1vid\.|egybestvid\.|vidspeed\.|vidmoly\.|streamwish\./i.test(embed.split("/")[2] || "") ? 0 : 1;
+    embeds.sort((a, b) => rank(a.embed) - rank(b.embed));
+
+    for (const target of embeds.slice(0, 8)) {
+      if (process.env.EGYBEST_DEBUG) log("embed", target.embed.slice(0, 60));
+      await streamsFromEmbed(target.embed, media, target.server);
       if (media.length >= 4) break;
     }
+    if (process.env.EGYBEST_DEBUG) log("media", media.length);
 
     const streams = [];
     const seen = new Set();

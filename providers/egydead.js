@@ -20,8 +20,9 @@ let sessionAt = 0;
 
 function decodeEntities(value) {
   return String(value || "")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, num) => String.fromCodePoint(Number(num)))
     .replace(/&amp;/g, "&")
-    .replace(/&#0?39;/g, "'")
     .replace(/&quot;/g, '"')
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">");
@@ -94,45 +95,79 @@ async function api(path, tries = 2) {
   return null;
 }
 
+const metaCache = new Map();
+
 async function tmdbMeta(id, mediaType) {
-  const key = TMDB_KEY;
+  const key = `${mediaType}|${id}`;
+  const cached = metaCache.get(key);
+  if (cached && Date.now() - cached.at < 30 * 60 * 1000) return cached.meta;
   const clean = String(id || "").replace(/^(?:tmdb:|egydead:)/i, "").trim();
+  const apiKey = TMDB_KEY;
+  const collect = (data) => ({
+    title: data?.title || data?.name || "",
+    original: data?.original_title || data?.original_name || "",
+    arTitle: "",
+    arOriginal: "",
+    year: String(data?.release_date || data?.first_air_date || "").slice(0, 4),
+    tmdbId: String(data?.id || ""),
+    imdbId: "",
+  });
+  let meta = null;
   try {
     if (/^tt\d+$/i.test(clean)) {
-      const res = await fetch(
-        `${TMDB}/find/${encodeURIComponent(clean)}?api_key=${key}&external_source=imdb_id&language=en-US`,
-        { signal: AbortSignal.timeout(15000) },
+      const [en, ar] = await Promise.all(
+        ["en-US", "ar-SA"].map((language) =>
+          fetch(
+            `${TMDB}/find/${encodeURIComponent(clean)}?api_key=${apiKey}&external_source=imdb_id&language=${language}`,
+            { signal: AbortSignal.timeout(15000) },
+          )
+            .then((res) => res.json())
+            .catch(() => ({})),
+        ),
       );
-      const data = await res.json().catch(() => ({}));
-      const hit = (mediaType === "movie" ? data.movie_results : data.tv_results)?.[0];
+      const hit = (mediaType === "movie" ? en.movie_results : en.tv_results)?.[0];
+      const arHit = (mediaType === "movie" ? ar.movie_results : ar.tv_results)?.[0];
       if (hit) {
-        return {
-          title: hit.title || hit.name || "",
-          original: hit.original_title || hit.original_name || "",
-          year: String(hit.release_date || hit.first_air_date || "").slice(0, 4),
-          tmdbId: String(hit.id || ""),
-          imdbId: clean,
-        };
+        meta = collect({ ...hit, id: hit.id });
+        if (arHit) {
+          meta.arTitle = arHit.title || arHit.name || "";
+          meta.arOriginal = arHit.original_title || arHit.original_name || "";
+        }
+        meta.imdbId = clean;
       }
     }
-    if (/^\d+$/.test(clean)) {
+    if (!meta && /^\d+$/.test(clean)) {
       const kind = mediaType === "movie" ? "movie" : "tv";
-      const res = await fetch(`${TMDB}/${kind}/${clean}?api_key=${key}&language=en-US`, {
-        signal: AbortSignal.timeout(15000),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (data && (data.title || data.name)) {
-        return {
-          title: data.title || data.name || "",
-          original: data.original_title || data.original_name || "",
-          year: String(data.release_date || data.first_air_date || "").slice(0, 4),
-          tmdbId: String(data.id || clean),
-          imdbId: "",
-        };
+      const [en, ar] = await Promise.all(
+        ["en-US", "ar-SA"].map((language) =>
+          fetch(`${TMDB}/${kind}/${clean}?api_key=${apiKey}&language=${language}`, {
+            signal: AbortSignal.timeout(15000),
+          })
+            .then((res) => res.json())
+            .catch(() => ({})),
+        ),
+      );
+      if (en && (en.title || en.name)) {
+        meta = collect({ ...en, id: en.id || clean });
+        meta.arTitle = ar?.title || ar?.name || "";
+        meta.arOriginal = ar?.original_title || ar?.original_name || "";
       }
     }
   } catch {}
-  return { title: "", original: "", year: "", tmdbId: /^\d+$/.test(clean) ? clean : "", imdbId: /^tt\d+$/.test(clean) ? clean : "" };
+  if (!meta) {
+    meta = {
+      title: "",
+      original: "",
+      arTitle: "",
+      arOriginal: "",
+      year: "",
+      tmdbId: /^\d+$/.test(clean) ? clean : "",
+      imdbId: /^tt\d+$/.test(clean) ? clean : "",
+    };
+  }
+  metaCache.set(key, { at: Date.now(), meta });
+  if (metaCache.size > 200) metaCache.clear();
+  return meta;
 }
 
 async function search(query) {
@@ -141,9 +176,25 @@ async function search(query) {
   return (data?.results || []).filter((row) => row && row.id && (row.model_type === "title" || row.type === "movie" || row.name));
 }
 
+function metaNames(meta) {
+  return [...new Set([meta.title, meta.original, meta.arTitle, meta.arOriginal].filter(Boolean))];
+}
+
+function variants(name) {
+  const out = new Set();
+  const base = String(name || "").replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
+  if (base) out.add(base);
+  const stripped = base
+    .replace(/^(مسلسل|فيلم|برنامج|انمي|أنمي)\s+/i, "")
+    .replace(/\s+(مدبلج|مدبلجة|مترجم|مترجمة|كامل)$/i, "")
+    .trim();
+  if (stripped) out.add(stripped);
+  return [...out];
+}
+
 function pickTitle(results, meta, mediaType) {
   if (!Array.isArray(results) || !results.length) return null;
-  const wanted = normalize(meta.title || meta.original || "");
+  const wanted = metaNames(meta).map(normalize).filter(Boolean);
   const wantedYear = String(meta.year || "");
   const imdb = String(meta.imdbId || "");
   const tmdb = String(meta.tmdbId || "");
@@ -156,7 +207,9 @@ function pickTitle(results, meta, mediaType) {
     if (tmdb && String(row.tmdb_id || "") === tmdb) score += 120;
     if (imdb && String(row.imdb_id || "") === imdb) score += 120;
     const name = normalize(row.name);
-    if (wanted && name.includes(wanted)) score += 60;
+    for (const phrase of wanted) {
+      if (name.includes(phrase)) score = Math.max(score, 60 + phrase.split(" ").length * 10);
+    }
     if (wantedYear && String(row.year || "").slice(0, 4) === wantedYear) score += 25;
     if (mediaType === "movie" && !isSeries) score += 20;
     if (mediaType !== "movie" && isSeries) score += 30;
@@ -171,19 +224,20 @@ function pickTitle(results, meta, mediaType) {
 
 async function findTitle(id, mediaType, season, episode, context = {}) {
   let meta = await tmdbMeta(id, mediaType);
-  if (!meta.title && context.title) {
-    meta = { ...meta, title: String(context.title), original: "" };
+  if (!metaNames(meta).length && context.title) {
+    meta = { ...meta, title: String(context.title), original: "", arTitle: "", arOriginal: "" };
   }
-  if (!meta.title && !meta.original) return null;
+  const names = metaNames(meta);
+  if (!names.length) return null;
   const year = meta.year || "";
-  const names = [...new Set([meta.title, meta.original].filter(Boolean))];
   const queries = [];
   for (const name of names) {
-    if (year) queries.push(`${name} ${year}`);
-    queries.push(name);
+    for (const variant of variants(name)) {
+      if (year) queries.push(`${variant} ${year}`);
+      queries.push(variant);
+    }
   }
-  if (!queries.length) return null;
-  for (const query of queries) {
+  for (const query of [...new Set(queries)]) {
     const results = await search(query);
     const hit = pickTitle(results, meta, mediaType);
     if (hit) return hit;
