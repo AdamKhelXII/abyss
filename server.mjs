@@ -3752,8 +3752,9 @@ async function proxyStream(req, res, src) {
   // through fetch; other requests retry with fetch if the socket path is blocked.
   const looksPlaylist = /\.(m3u8|txt)(\?|$)/i.test(target.pathname);
   if (looksPlaylist) {
+    // Fetch first: some hosts reject Node's TLS fingerprint. If fetch fails on
+    // a certificate mismatch, fall through to requestOnce's insecure retry.
     if (await proxyFetch(req, res, target, headers)) return;
-    return json(res, 415, { error: "unsupported content" });
   }
 
   try {
