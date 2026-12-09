@@ -233,8 +233,8 @@ async function findTitle(id, mediaType, season, episode, context = {}) {
   const queries = [];
   for (const name of names) {
     for (const variant of variants(name)) {
-      if (year) queries.push(`${variant} ${year}`);
       queries.push(variant);
+      if (year) queries.push(`${variant} ${year}`);
     }
   }
   for (const query of [...new Set(queries)]) {

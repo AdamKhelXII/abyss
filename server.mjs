@@ -2842,7 +2842,9 @@ async function runProviders({ id, type, season, episode, title, anime, onBatch, 
       batch.length === 1 ? priorityCap : batchCap,
       Math.max(1200, budget - Date.now()),
     );
-    const settleMs = batch.includes("egydead") || batch.includes("egybest") ? 9000 : 5000;
+    const settleMs = onBatch
+      ? (batch.includes("egydead") || batch.includes("egybest") ? 9000 : 5000)
+      : 800;
     i += i === 0 ? firstSize : 3;
     batchesRun += 1;
 
