@@ -3476,14 +3476,14 @@ function negotiate(acceptEncoding = "") {
   return "";
 }
 
-function encodeBody(buf, enc) {
+function encodeBody(buf, enc, quality = 5) {
   if (!enc || buf.length < 1024) return buf;
-  const key = crypto.createHash("sha1").update(buf).digest("hex") + ":" + enc;
+  const key = crypto.createHash("sha1").update(buf).digest("hex") + ":" + enc + ":" + quality;
   const hit = encodedCache.get(key);
   if (hit) return hit;
   const out =
     enc === "br"
-      ? zlib.brotliCompressSync(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } })
+      ? zlib.brotliCompressSync(buf, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: quality } })
       : enc === "zstd"
         ? zlib.zstdCompressSync(buf)
         : zlib.gzipSync(buf, { level: 6 });
@@ -3519,7 +3519,8 @@ function send(res, req, status, body, type, cache = "no-store") {
   if (COMPRESSIBLE.test(type)) {
     const enc = negotiate(req?.headers["accept-encoding"]);
     if (enc && buf.length >= 1024) {
-      out = encodeBody(buf, enc);
+      const quality = /javascript|css|svg/i.test(type) ? 9 : 5;
+      out = encodeBody(buf, enc, quality);
       headers["Content-Encoding"] = enc;
     }
   }
