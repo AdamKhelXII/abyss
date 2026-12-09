@@ -137,24 +137,24 @@ NVIDIA_TRANSLATION_MODEL=nvidia/nemotron-3-ultra-550b-a55b
 
 ## Addon integrations
 
-ABYSS also consumes community Stremio/Nuvio addons directly, so their catalogs and
-streams appear next to the native providers:
+ABYSS also consumes community Stremio/Nuvio addons for **catalog browsing**.
+Playback is always resolved by the two built-in providers (EgyDead/EgyBest):
 
 | Addon | What it adds |
 |---|---|
-| **AKO Arabic** (`akotv.sweenyxq.me`) | 11 Arabic sources; 6 catalog shelves (Arabic movies/series, Ramadan, Turkish, classics, anime); 320p/480p MP4 + HLS |
-| **Krtoon Zaman** (`krtoonzaman.albranmaze7.workers.dev`) | 2,293 Arabic cartoon/anime series + 1,607 films; 1080p/720p/360p HLS |
+| **AKO Arabic** (`akotv.sweenyxq.me`) | 6 catalog shelves (Arabic movies/series, Ramadan, Turkish, classics, anime) |
+| **Krtoon Zaman** (`krtoonzaman.albranmaze7.workers.dev`) | 2,293 Arabic cartoon/anime series + 1,607 films as catalog rows |
 | **Cinemeta** (`v3-cinemeta.strem.io`) | IMDb-only title fallback when the local index and TMDB are thin |
 | **OpenSubtitles v3** (`opensubtitles-v3.strem.io`) | Keyless Arabic SRT for movies **and episodes** |
 | **YIFY** (`yifysubtitles.ch`) | Keyless Arabic movie subtitles, ZIP → WebVTT |
 
-Catalog items from AKO/Krtoon are prefixed (`ako_`, `krtoon_`) and resolved by their
-own module, so they keep working even when the generic providers change.
+Catalog ids such as `ako_…` or `krtoon_…` keep their shelf but resolve playback
+through EgyDead/EgyBest by title, so no disabled scraper is ever called.
 
 ## Subtitles
 
-Arabic-subbed releases come from the Arabic providers themselves (Akwam ships
-Arabic hard-subs), so playback does not depend on any subtitle API. For worldwide
+Arabic-subbed releases come from EgyDead/EgyBest, so playback does not depend on
+any subtitle API. For worldwide
 titles, HLS sources expose their own subtitle renditions and the player lists them
 in the «الترجمة» menu (Arabic auto-selected when present).
 
@@ -205,10 +205,10 @@ The UI never asks for a key: without one, sources and HLS tracks carry the subti
 - Identical resolves are deduplicated in flight; empty results are cached for 45 s so a retry is instant.
 - Search is cached 5 min (773 ms → **4 ms**) and smart search 15 min (7 s → **14 ms**); most title queries answer in **30–300 ms** from the index.
 - Subtitles start loading in parallel with the stream and are cached 30 min (3.2 s → **13 ms**).
-- Provider health shortens the Akwam priority window after repeated timeouts; Akwam and VixSrc run in parallel so a slow Arabic scraper no longer blocks playback.
+- Provider health shortens the priority window after repeated timeouts; EgyDead and EgyBest race in parallel so one slow library never blocks playback.
 - `/api/stream` rejects loopback/LAN/redirect SSRF targets, blocks HTML/image responses from the ABYSS origin, retries CDNs with incomplete TLS chains, and caps open-ended MP4 ranges at 4 MB.
 - Request Host is allowlisted to localhost/private/LAN addresses (blocks DNS rebinding), cross-origin CORS headers are no longer sent, media playlists are capped at 4 MB, search/suggest/resolve have concurrency guards, and posters must be http(s) with no quote/control characters.
-- Local provider ids whose scraper is dead fall back to Akwam/EgyDead by title for at most 8 seconds; watch-page ids (QDrama/ShahidWBas) never receive a season/episode argument.
+- Catalog ids whose original scraper is disabled fall back to EgyDead/EgyBest by title; watch-page ids never receive a season/episode argument.
 
 ## Cross-device sync (اختياري)
 
@@ -231,42 +231,22 @@ It tries **Anime Slayer** (720p/480p MP4, Arabic-subbed) then **Stardima**
 (Arabic dub), returning real direct files instead of iframes. The bridge is
 cached for 10 minutes. `anicli` is tried first for every anime title, then VixSrc.
 
-## EgyDead (Cloudflare, automatic)
+## EgyDead (public JSON API)
 
-`https://tv11.egydead.live` is behind Cloudflare's managed challenge. A **fresh
-`cf_clearance` + curl_cffi (Chrome TLS impersonation)** can read the site and the
-CDN1/hoster players directly; ABYSS uses that as a **2–3 s fast path**. When a
-page needs real JS (StreamHG, some movie hosters), it falls back to **nodriver**
-with a persistent Chrome profile in `data/chrome-profile`.
+`egydead.ca` mirrors the tv10/tv11 library behind a plain Laravel JSON API, so
+ABYSS no longer needs a Cloudflare solver, curl_cffi or Chrome. One GET to the
+homepage returns an `XSRF-TOKEN` cookie; API calls send it as `X-XSRF-TOKEN`.
 
-- `tools/egydead_http.py`: curl_cffi search → page (`POST View=1`) → series/season/episode
-  → CDN1 Inertia `props.streams` or unpacked hoster JS (EarnVids/vidmoly) → HLS
-- `tools/egydead_bridge.py`: real Chrome fallback; exports the fresh cookie/UA so
-  the next request can use the fast path again
-- the first HLS master wins; the URL is cached for 10 min
+- `GET /api/v1/search/<title>?loader=searchPage` → `tmdb_id`, `imdb_id`, `is_series`
+- `GET /api/v1/titles/<id>` → movie `primary_video.id`
+- `GET /api/v1/titles/<id>/seasons/<n>` → episode list with `primary_video.id`
+- `GET /api/v1/videos/<id>` → `video.src` (an embed or a direct m3u8)
+- embeds are parsed locally; packed (Dean Edwards) players are unpacked to their
+  HLS master
 
-Install once:
-
-```bash
-.venv/Scripts/pip install nodriver curl_cffi
-```
-
-Run either path alone:
-
-```bash
-.venv/Scripts/python tools/egydead_http.py '{"title":"Inception","type":"movie"}'
-.venv/Scripts/python tools/egydead_bridge.py '{"title":"Inception","type":"movie"}'
-.venv/Scripts/python tools/egydead_http.py '{"title":"Breaking Bad","type":"series","season":1,"episode":1}'
-```
-
-The Cloudflare cookie is stored by Chrome inside `data/chrome-profile`; run
-`python tools/egydead_cookie.py` to refresh it if the profile is ever removed.
-The first run opens a real Chrome window (moved off-screen); later runs reuse the
-warm profile. HLS playlists from vidmoly/streamruby are rewritten through
-`/api/stream`, because their child playlists do not send CORS headers.
-
-Without nodriver (for example in a plain Docker image) the provider falls back to
-the cookie-only HTTP path and is skipped when no `data/egydead.cookie` exists.
+The session is reused for 20 minutes and refreshed on 401. The old
+`tools/egydead_*.py` Chrome helpers are archived; they only worked on Windows
+(`msvcrt`) and were the cause of the host's out-of-memory restarts.
 
 ## Watch together (سهرة)
 `#/party/CODE` plays one film or episode for everyone at the same second.
@@ -380,12 +360,9 @@ PartyKit / Cloudflare Durable Objects for room state.
 
 ## Sources
 
-**Streams:** Cinemana, CEE, Akwam, FaselHD, MyCima, Shahid4u, CimaNow, WeCima,
-EgyDead, Aflaam, Top Cinema, CimaClub, TukTukCima, TuniFlix, FlixMomo, QFilm,
-EGYBET, MySeed, AflamStream, CimaTN, 5TV, Oscar TV, ShahidWBas, CimaLight,
-QDrama, LodyNet, Krmzy, Eseek, Asia2TV, Anime3rb, Anime4Up, WitAnime, Animerco,
-AnimeWitcher, Anime Phoenix, AnimeRift, Bristege … plus VidSrc / VidLink /
-VidSrc XYZ / 2Embed / EmbedSU / VidSync / CineSrc / LordFlix.
+**Streams:** EgyDead (egydead.ca API) and EgyBest (egybesttv.net) for films and
+series; ani-cli-arabic for anime. All other scrapers and third-party embed
+mirrors are kept under `providers/_disabled/` and are never called.
 
 **Metadata:** TMDB, Jikan, TVmaze.
 **Subtitles:** Wyzie Subs, OpenSubtitles.
