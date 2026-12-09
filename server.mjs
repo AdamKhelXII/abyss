@@ -4008,6 +4008,27 @@ const server = http.createServer(async (req, res) => {
         host.includes("weebcentral") ? "https://weebcentral.com/" :
         host.includes("lastation") || host.includes("compsci88") ? "https://weebcentral.com/" :
         host.includes("comick") ? "https://comick.io/" : "";
+      const width = Math.max(0, Math.min(1600, Math.floor(Number(url.searchParams.get("w") || 0) || 0)));
+      if (width && process.env.ABYSS_IMAGE_RESIZE !== "0") {
+        try {
+          const resized = await fetch(`${READER_SERVER_URL}/image`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: target.href, width, quality: 72, referer }),
+            signal: AbortSignal.timeout(30000),
+          });
+          if (resized.ok && /^image\//.test(resized.headers.get("content-type") || "")) {
+            const buffer = Buffer.from(await resized.arrayBuffer());
+            res.writeHead(200, {
+              "Content-Type": resized.headers.get("content-type") || "image/webp",
+              "Content-Length": buffer.length,
+              "Cache-Control": "public, max-age=604800, immutable",
+              "X-Content-Type-Options": "nosniff",
+            });
+            return res.end(buffer);
+          }
+        } catch {}
+      }
       try {
         const upstream = await fetch(target.href, {
           headers: { "User-Agent": host.includes("mangadex") ? "ABYSS/2.1 (reader; contact: example@example.com)" : UA, ...(referer ? { Referer: referer } : {}) },

@@ -15,7 +15,7 @@ RUN apt-get update \
     fonts-liberation fonts-noto-core fonts-noto-color-emoji \
   && wget -q -O /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
   && apt-get install -y --no-install-recommends /tmp/chrome.deb \
-  && python3 -m pip install --break-system-packages --no-cache-dir requests beautifulsoup4 playwright \
+  && python3 -m pip install --break-system-packages --no-cache-dir requests beautifulsoup4 playwright pillow \
   && rm -rf /var/lib/apt/lists/* /tmp/chrome.deb
 
 COPY package.json ./

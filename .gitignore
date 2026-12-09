@@ -11,5 +11,6 @@ data/.chrome.lock
 data/lek-profile/
 data/lek-cache/
 data/translations/
+data/image-cache/
 data/gutenberg/
 data/search-index.json

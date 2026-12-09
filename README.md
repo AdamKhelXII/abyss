@@ -103,7 +103,7 @@ ABYSS now has a native reading library at `#/read`, with no iframe and no extern
 - **Manga Lek helper** — the server starts `tools/lek_solver.py` automatically. It needs Playwright and Google Chrome (`pip install playwright`). It opens a real Chrome window (positioned off-screen) once, then reuses the session. Set `ABYSS_LEK=0` to disable it, or run `python tools/lek_solver.py` yourself.
 - **Reader** — text reader with saved progress, or vertical manga reader with proxied page images. `tools/reader_server.py` keeps one Python worker warm for shelves and chapters; set `ABYSS_READER_SERVER=0` to fall back to one-shot processes.
 - **Library** — `Continue reading` on the home page and `#/read`; progress is stored in the browser under `abyss:reading`.
-- **Images** — page and cover images are proxied by `/api/read/image` with the correct referer, so hotlink protection and CORS do not break the reader.
+- **Images** — page and cover images are proxied by `/api/read/image` with the correct referer, so hotlink protection and CORS do not break the reader. Add `&w=860` to have the reader worker resize and convert to WebP (cached in `data/image-cache`, 7 days). Set `ABYSS_IMAGE_RESIZE=0` to serve originals.
 - **Build** — `npm run build:assets` regenerates `public/js/app.min.js` and `public/css/abyss.min.css`. Rebuild and bump `?v=` after editing the source files.
 
 The old `#/novels` route redirects to `#/read`. The Folio Next.js app is no longer required.

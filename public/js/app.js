@@ -3619,8 +3619,10 @@ const READ_SOURCE_NAMES = {
 const readSourceName = (id) => readSourceMeta(id)?.name || READ_SOURCE_NAMES[id] || id;
 const readCount = (value, singular, plural) => `${Number(value || 0).toLocaleString()} ${Number(value) === 1 ? singular : plural}`;
 
-function readImage(url) {
-  return url ? `/api/read/image?url=${encodeURIComponent(url)}` : "";
+function readImage(url, width = 0) {
+  if (!url) return "";
+  const size = width ? `&w=${Math.round(width)}` : "";
+  return `/api/read/image?url=${encodeURIComponent(url)}${size}`;
 }
 
 function readHue(title) {
@@ -3638,7 +3640,7 @@ function readInitials(title) {
 function readCover(item) {
   const fallback = `<span class="read-card__fallback" aria-hidden="true" style="--h:${readHue(item.title)}">${esc(readInitials(item.title))}</span>`;
   if (!item.cover) return fallback;
-  return `${fallback}<img src="${readImage(item.cover)}" alt="${esc(item.title || "")}" loading="lazy" decoding="async" onerror="this.remove()" />`;
+  return `${fallback}<img src="${readImage(item.cover, 342)}" alt="${esc(item.title || "")}" loading="lazy" decoding="async" onerror="this.remove()" />`;
 }
 
 async function readerCall(action, payload) {
@@ -3885,9 +3887,9 @@ async function viewReadDetail(params) {
   setPageMeta(info.title, info.description || `${info.title} on ABYSS`);
   app.innerHTML = `
     <article class="read-detail">
-      <div class="read-detail__bg" style="--img:url('${esc(readImage(info.cover))}')"></div>
+      <div class="read-detail__bg" style="--img:url('${esc(readImage(info.cover, 720))}')"></div>
       <div class="wrap read-detail__in">
-        <div class="read-detail__cover"><span class="read-detail__fallback">${esc(readInitials(info.title))}</span>${info.cover ? `<img src="${readImage(info.cover)}" alt="${esc(info.title)}" onerror="this.remove()" />` : ""}</div>
+        <div class="read-detail__cover"><span class="read-detail__fallback">${esc(readInitials(info.title))}</span>${info.cover ? `<img src="${readImage(info.cover, 420)}" alt="${esc(info.title)}" onerror="this.remove()" />` : ""}</div>
         <div class="read-detail__copy">
           <span class="eyebrow">${esc(label)} · ${esc(readSourceName(source))}</span>
           <h1 dir="auto">${esc(info.title)}</h1>
@@ -4148,7 +4150,7 @@ async function viewReadContent(params) {
         <div class="reader-nav">${prev ? `<a href="${chapterHref(prev)}">Previous</a>` : ""}${next ? `<a href="${chapterHref(next)}">Next</a>` : ""}</div>
       </header>
       <div class="reader-progress" id="readerProgress" aria-hidden="true"><i></i></div>
-      ${isManga ? `<div class="manga-pages" data-source="${esc(info?.url || "")}">${pages.map((image, i) => `<img src="${readImage(image)}" alt="Page ${i + 1}" loading="${i < 2 ? "eager" : "lazy"}" decoding="async" />`).join("") || `<div class="empty"><h2>No pages returned</h2><p>This chapter may only be available on the publisher's site.</p>${info?.url ? `<a class="btn btn--ghost" href="${esc(info.url)}" target="_blank" rel="noopener">Open source</a>` : ""}</div>`}</div>` :
+      ${isManga ? `<div class="manga-pages" data-source="${esc(info?.url || "")}">${pages.map((image, i) => `<img src="${readImage(image, 860)}" alt="Page ${i + 1}" loading="${i < 2 ? "eager" : "lazy"}" decoding="async" />`).join("") || `<div class="empty"><h2>No pages returned</h2><p>This chapter may only be available on the publisher's site.</p>${info?.url ? `<a class="btn btn--ghost" href="${esc(info.url)}" target="_blank" rel="noopener">Open source</a>` : ""}</div>`}</div>` :
         `<article class="reader-body wrap"><h1>${esc(displayTitle || `Chapter ${chapter}`)}</h1>${translationTools}<div id="chapterView" class="reader-prose" lang="en" dir="ltr">${readChapterHtml(content)}</div></article>`}
       <footer class="reader-bottom wrap">
         ${prev ? `<a class="btn btn--ghost btn--sm" href="${chapterHref(prev)}">← Previous</a>` : "<span></span>"}
