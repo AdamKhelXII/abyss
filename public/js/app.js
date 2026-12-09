@@ -3552,8 +3552,7 @@ const SOURCES = {
     ["moviebox", "MovieBox", "Automatic subtitles · no key"],
   ],
   "Built with": [
-    ["nuvio", "Arabic-Nuvio", "Catalog & providers", "https://github.com/SafaaSalam/Arabic-Nuvio"],
-    ["cenima", "cenima-cli", "Arabic movies & series", "https://github.com/np4abdou1/cenima-cli"],
+    ["nuvio", "Arabic-Nuvio", "Catalog data", "https://github.com/SafaaSalam/Arabic-Nuvio"],
     ["anicliar", "ani-cli-arabic", "Arabic anime", "https://github.com/np4abdou1/ani-cli-arabic"],
   ],
 };
