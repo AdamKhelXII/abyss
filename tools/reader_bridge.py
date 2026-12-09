@@ -1367,6 +1367,85 @@ def shamela_content(book_id: str, chapter):
 # CLI
 # ---------------------------------------------------------------------------
 
+def dispatch(command, *, kind="", source="", q="", item_id="", chapter="", list_name="popular", lang="en", page=1):
+    """Run one reader request. Used by the CLI and by tools/reader_server.py."""
+    if command == "catalog":
+        return catalog(source, list_name, page, lang)
+    if command == "search":
+        kind = kind or ("classic" if source in {"gutenberg", "shamela"} else "manga")
+        if source == "novelphoenix" or kind == "novel":
+            return novelphoenix_search(q, page)
+        if source == "mangaswat":
+            return swat_search(q, page, lang)
+        if source == "mangalek":
+            return mangalek_search(q, page)
+        if source == "xoxocomics":
+            return xoxo_search(q, page)
+        if source == "weebcentral":
+            return weeb_search(q, page)
+        if source == "mangadex":
+            return md_search(q, page, lang)
+        if source == "gutenberg":
+            return gutenberg_search(q, page)
+        if source == "shamela":
+            return shamela_search(q, page)
+        return kaka_search(q, page)
+    if command == "info":
+        if source == "novelphoenix":
+            return novelphoenix_info(item_id, page)
+        if source == "mangaswat":
+            return swat_info(item_id)
+        if source == "mangalek":
+            return mangalek_info(item_id)
+        if source == "xoxocomics":
+            return xoxo_info(item_id)
+        if source == "weebcentral":
+            return weeb_info(item_id)
+        if source == "mangadex":
+            return md_info(item_id, lang)
+        if source == "gutenberg":
+            return gutenberg_info(item_id)
+        if source == "shamela":
+            return shamela_info(item_id)
+        return kaka_info(item_id)
+    if command == "chapters":
+        if source == "novelphoenix":
+            chapters, pages, count = novelphoenix_chapters(item_id, page)
+            return {"chapters": chapters, "page": page, "pages": pages, "chapterCount": count}
+        if source == "mangaswat":
+            return {"chapters": swat_chapters(item_id)}
+        if source == "mangalek":
+            return {"chapters": mangalek_info(item_id)["chapters"]}
+        if source == "xoxocomics":
+            return {"chapters": xoxo_chapters(item_id)}
+        if source == "weebcentral":
+            return {"chapters": weeb_info(item_id)["chapters"]}
+        if source == "mangadex":
+            return {"chapters": md_chapters(item_id, lang)}
+        if source == "gutenberg":
+            return {"chapters": gutenberg_info(item_id)["chapters"]}
+        if source == "shamela":
+            return {"chapters": shamela_info(item_id)["chapters"]}
+        return {"chapters": kaka_chapters(item_id)}
+    if source == "novelphoenix":
+        return novelphoenix_content(item_id, chapter)
+    if source == "mangaswat":
+        return swat_content(item_id, chapter)
+    if source == "mangalek":
+        return mangalek_content(item_id, chapter)
+    if source == "xoxocomics":
+        return xoxo_content(item_id, chapter)
+    if source == "weebcentral":
+        return weeb_content(item_id, chapter)
+    if source == "mangadex":
+        return md_content(item_id, chapter)
+    if source == "gutenberg":
+        return gutenberg_content(item_id, chapter)
+    if source == "shamela":
+        return shamela_content(item_id, chapter)
+    return kaka_content(item_id, chapter)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["search", "info", "chapters", "content", "catalog"])
@@ -1379,88 +1458,11 @@ def main():
     parser.add_argument("--lang", default="en")
     parser.add_argument("--page", type=int, default=1)
     args = parser.parse_args()
-    source = args.source
-    command = args.command
-    if command == "catalog":
-        result = catalog(source, args.list, args.page, args.lang)
-    elif command == "search":
-        kind = args.kind or ("classic" if source in {"gutenberg", "shamela"} else "manga")
-        if source == "novelphoenix" or kind == "novel":
-            result = novelphoenix_search(args.q, args.page)
-        elif source == "mangaswat":
-            result = swat_search(args.q, args.page, args.lang)
-        elif source == "mangalek":
-            result = mangalek_search(args.q, args.page)
-        elif source == "xoxocomics":
-            result = xoxo_search(args.q, args.page)
-        elif source == "weebcentral":
-            result = weeb_search(args.q, args.page)
-        elif source == "mangadex":
-            result = md_search(args.q, args.page, args.lang)
-        elif source == "gutenberg":
-            result = gutenberg_search(args.q, args.page)
-        elif source == "shamela":
-            result = shamela_search(args.q, args.page)
-        else:
-            result = kaka_search(args.q, args.page)
-    elif command == "info":
-        if source == "novelphoenix":
-            result = novelphoenix_info(args.id, args.page)
-        elif source == "mangaswat":
-            result = swat_info(args.id)
-        elif source == "mangalek":
-            result = mangalek_info(args.id)
-        elif source == "xoxocomics":
-            result = xoxo_info(args.id)
-        elif source == "weebcentral":
-            result = weeb_info(args.id)
-        elif source == "mangadex":
-            result = md_info(args.id, args.lang)
-        elif source == "gutenberg":
-            result = gutenberg_info(args.id)
-        elif source == "shamela":
-            result = shamela_info(args.id)
-        else:
-            result = kaka_info(args.id)
-    elif command == "chapters":
-        if source == "novelphoenix":
-            chapters, pages, count = novelphoenix_chapters(args.id, args.page)
-            result = {"chapters": chapters, "page": args.page, "pages": pages, "chapterCount": count}
-        elif source == "mangaswat":
-            result = {"chapters": swat_chapters(args.id)}
-        elif source == "mangalek":
-            result = {"chapters": mangalek_info(args.id)["chapters"]}
-        elif source == "xoxocomics":
-            result = {"chapters": xoxo_chapters(args.id)}
-        elif source == "weebcentral":
-            result = {"chapters": weeb_info(args.id)["chapters"]}
-        elif source == "mangadex":
-            result = {"chapters": md_chapters(args.id, args.lang)}
-        elif source == "gutenberg":
-            result = {"chapters": gutenberg_info(args.id)["chapters"]}
-        elif source == "shamela":
-            result = {"chapters": shamela_info(args.id)["chapters"]}
-        else:
-            result = {"chapters": kaka_chapters(args.id)}
-    else:
-        if source == "novelphoenix":
-            result = novelphoenix_content(args.id, args.chapter)
-        elif source == "mangaswat":
-            result = swat_content(args.id, args.chapter)
-        elif source == "mangalek":
-            result = mangalek_content(args.id, args.chapter)
-        elif source == "xoxocomics":
-            result = xoxo_content(args.id, args.chapter)
-        elif source == "weebcentral":
-            result = weeb_content(args.id, args.chapter)
-        elif source == "mangadex":
-            result = md_content(args.id, args.chapter)
-        elif source == "gutenberg":
-            result = gutenberg_content(args.id, args.chapter)
-        elif source == "shamela":
-            result = shamela_content(args.id, args.chapter)
-        else:
-            result = kaka_content(args.id, args.chapter)
+    result = dispatch(
+        args.command,
+        kind=args.kind, source=args.source, q=args.q, item_id=args.id,
+        chapter=args.chapter, list_name=args.list, lang=args.lang, page=args.page,
+    )
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print(json.dumps(result, ensure_ascii=False))
 

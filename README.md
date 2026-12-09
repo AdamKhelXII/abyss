@@ -101,7 +101,7 @@ ABYSS now has a native reading library at `#/read`, with no iframe and no extern
 - **Classics** — Project Gutenberg for public-domain world literature and Shamela for Arabic heritage books.
 - **Manga Lek** — the deepest Arabic manga/manhwa catalog. Catalog and search use the site's open Madara endpoint; details, chapter lists and chapter pages use a warm Chrome helper (`tools/lek_solver.py`) that clears Cloudflare's managed challenge. Covers and page images are proxied with the Manga Lek referer.
 - **Manga Lek helper** — the server starts `tools/lek_solver.py` automatically. It needs Playwright and Google Chrome (`pip install playwright`). It opens a real Chrome window (positioned off-screen) once, then reuses the session. Set `ABYSS_LEK=0` to disable it, or run `python tools/lek_solver.py` yourself.
-- **Reader** — text reader with saved progress, or vertical manga reader with proxied page images.
+- **Reader** — text reader with saved progress, or vertical manga reader with proxied page images. `tools/reader_server.py` keeps one Python worker warm for shelves and chapters; set `ABYSS_READER_SERVER=0` to fall back to one-shot processes.
 - **Library** — `Continue reading` on the home page and `#/read`; progress is stored in the browser under `abyss:reading`.
 - **Images** — page and cover images are proxied by `/api/read/image` with the correct referer, so hotlink protection and CORS do not break the reader.
 

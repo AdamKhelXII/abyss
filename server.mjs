@@ -2149,6 +2149,9 @@ async function cenimaAvailable() {
 
 /* ---------------- reader bridge (novels, manga, classics) ---------------- */
 const READER_BRIDGE = path.join(__dirname, "tools", "reader_bridge.py");
+const READER_SERVER = path.join(__dirname, "tools", "reader_server.py");
+const READER_SERVER_URL = (process.env.ABYSS_READER_URL || "http://127.0.0.1:8792").replace(/\/+$/, "");
+let readerServerProc = null;
 const readerCache = new Map();
 const READER_TTL = 10 * 60 * 1000;
 const READER_CONCURRENCY = Math.max(1, Number(process.env.ABYSS_READER_CONCURRENCY || 3));
@@ -2169,9 +2172,60 @@ async function withReaderSlot(task) {
   }
 }
 
+function readerPayload(args) {
+  const payload = { command: args[0] };
+  for (let i = 1; i < args.length; i += 2) {
+    const key = String(args[i] || "").replace(/^--/, "");
+    const value = args[i + 1];
+    if (key === "id") payload.item_id = value;
+    else if (key === "list") payload.list_name = value;
+    else if (key === "page") payload.page = Number(value) || 1;
+    else payload[key] = value;
+  }
+  return payload;
+}
+
+async function runReaderHttp(args, timeout) {
+  const response = await fetch(`${READER_SERVER_URL}/call`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(readerPayload(args)),
+    signal: AbortSignal.timeout(Math.max(5000, timeout)),
+  });
+  if (!response.ok) throw new Error(`reader server HTTP ${response.status}`);
+  const data = await response.json();
+  if (!data?.ok) return { error: String(data?.error || "reader error") };
+  return data.value && data.value.error ? { error: data.value.error } : data.value;
+}
+
 function runReader(args, timeout = 90000) {
   if (!CENIMA_PY || !existsSync(READER_BRIDGE)) return Promise.resolve(null);
-  return withReaderSlot(() => runReaderProcess(args, timeout));
+  return withReaderSlot(async () => {
+    if (process.env.ABYSS_READER_SERVER !== "0") {
+      try {
+        return await runReaderHttp(args, timeout);
+      } catch {}
+    }
+    return runReaderProcess(args, timeout);
+  });
+}
+
+function startReaderServer() {
+  if (process.env.ABYSS_READER_SERVER === "0" || !CENIMA_PY || !existsSync(READER_SERVER)) return;
+  try {
+    const log = openSync(path.join(__dirname, "data", "reader-server.log"), "a");
+    readerServerProc = spawn(CENIMA_PY, [READER_SERVER], {
+      cwd: __dirname,
+      env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+      stdio: ["ignore", log, log],
+      windowsHide: true,
+    });
+    readerServerProc.on("error", () => {});
+    readerServerProc.on("exit", (code) => {
+      readerServerProc = null;
+      if (code) setTimeout(startReaderServer, 5000).unref?.();
+    });
+  } catch {}
 }
 
 function runReaderProcess(args, timeout) {
@@ -5412,6 +5466,12 @@ server.listen(PORT, HOST, () => {
         .then(() => console.log(`[search] index: ${searchIndex.length} items`))
         .catch(() => {});
     }, 45000).unref?.();
+  }
+
+  // Keep one Python reader process warm instead of spawning per request.
+  if (process.env.ABYSS_READER_SERVER !== "0") {
+    process.once("exit", () => { try { readerServerProc?.kill(); } catch {} });
+    setTimeout(startReaderServer, 900).unref?.();
   }
 
   // Warm the Read shelves after the heavier boot work settles.
