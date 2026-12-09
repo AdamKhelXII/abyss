@@ -7,7 +7,8 @@
   "scripts": {
     "start": "node server.mjs",
     "dev": "node --watch server.mjs",
-    "test": "node --test tools/translation.test.mjs"
+    "test": "node --test tools/translation.test.mjs",
+    "build:assets": "npx --yes esbuild public/js/app.js --minify --format=esm --outfile=public/js/app.min.js && npx --yes esbuild public/css/abyss.css --minify --outfile=public/css/abyss.min.css"
   },
   "engines": {
     "node": ">=18"
