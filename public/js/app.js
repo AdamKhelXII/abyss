@@ -577,6 +577,7 @@ function setHeroImage(bg, item) {
     if (i >= candidates.length) return;
     const url = candidates[i++];
     const probe = new Image();
+    probe.fetchPriority = "high";
     probe.onload = () => {
       if (probe.naturalWidth >= 400) bg.style.setProperty("--img", `url('${url.replace(/'/g, "%27")}')`);
       else tryNext();
@@ -685,6 +686,12 @@ async function viewHome() {
     </section>
     <div id="homeRails"></div>`;
 
+  // Repeat visits paint the remembered hero instantly, then refresh it.
+  try {
+    const cached = JSON.parse(localStorage.getItem("abyss:hero") || "null");
+    if (cached && cached.id) paintHero(cached);
+  } catch {}
+
   const rails = document.getElementById("homeRails");
   rails.innerHTML = ["Trending worldwide", "Popular worldwide movies", "Global series", "Korean", "New movies"].map((t) => `
     <section class="sect"><div class="wrap">
@@ -702,7 +709,17 @@ async function viewHome() {
     getCatalog(pick("world_popular_movies")),
   ]);
   const hero = pickHero([...wTrend, ...wMovies].slice(0, 90));
-  if (hero) paintHero(hero);
+  if (hero) {
+    paintHero(hero);
+    try {
+      const slim = {
+        id: hero.id, name: hero.name, type: hero.type, group: hero.group,
+        poster: hero.poster, background: hero.background, year: hero.year,
+        rating: hero.rating, genres: hero.genres, description: hero.description,
+      };
+      localStorage.setItem("abyss:hero", JSON.stringify(slim));
+    } catch {}
+  }
 
   const [wTv, wTop, wKorean, wTurkish, latestMovies, latestSeries, anime, trending, akwam, cinemana] = await Promise.all([
     getCatalog(pick("world_popular_tv", "series")),
