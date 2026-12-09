@@ -1,5 +1,5 @@
 /* ABYSS service worker: app shell, catalog SWR, image cache. */
-const VERSION = "abyss-v56";
+const VERSION = "abyss-v58";
 const IMAGE_CACHE = "abyss-img-v1";
 const API_CACHE = "abyss-api-v1";
 const ASSET_CACHE = "abyss-asset-v1";
@@ -117,7 +117,7 @@ self.addEventListener("fetch", (event) => {
 
   if (url.pathname.startsWith("/api/")) {
     if (/^\/api\/(rows|catalog|browse|item|meta|embeds|subs)$/.test(url.pathname)) {
-      event.respondWith(staleWhileRevalidate(req, API_CACHE, 200));
+      event.respondWith(staleWhileRevalidate(req, API_CACHE, 200, 120000));
     }
     return;
   }

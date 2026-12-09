@@ -696,9 +696,15 @@ async function viewHome() {
   const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
   const pick = (id, fallbackType = "movie") => byId[id] || { id, type: fallbackType, title: id, note: "" };
 
-  const [wTrend, wMovies, wTv, wTop, wKorean, wTurkish, latestMovies, latestSeries, anime, trending, akwam, cinemana] = await Promise.all([
+  // Paint the hero from the two priority catalogs, then collect the rails.
+  const [wTrend, wMovies] = await Promise.all([
     getCatalog(pick("world_trending")),
     getCatalog(pick("world_popular_movies")),
+  ]);
+  const hero = pickHero([...wTrend, ...wMovies].slice(0, 90));
+  if (hero) paintHero(hero);
+
+  const [wTv, wTop, wKorean, wTurkish, latestMovies, latestSeries, anime, trending, akwam, cinemana] = await Promise.all([
     getCatalog(pick("world_popular_tv", "series")),
     getCatalog(pick("world_top_movies")),
     getCatalog(pick("world_korean", "series")),
@@ -710,9 +716,6 @@ async function viewHome() {
     getCatalog(pick("src_akwam_movies")),
     getCatalog(pick("src_cinemana_movies")),
   ]);
-
-  const hero = pickHero([...wTrend, ...wMovies, ...latestMovies, ...cinemana].slice(0, 90));
-  if (hero) paintHero(hero);
 
   healSavedPosters().catch(() => {});
   const progress = Object.values(readProgress())
