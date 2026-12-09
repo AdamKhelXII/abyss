@@ -2224,6 +2224,24 @@ const READER_SOURCES = {
 // Arabic sources and reader-only HTML never go through this endpoint.
 const TRANSLATABLE_SOURCES = new Set(["novelphoenix"]);
 
+// The Read hub's seven shelves are the coldest common reader path. Warm them
+// once after boot (three Python processes at a time via withReaderSlot).
+const READ_SHELF_WARM = [
+  ["search", "--kind", "manga", "--source", "mangakakalot", "--lang", "en", "--page", "1", "--q", "one piece"],
+  ["search", "--kind", "manga", "--source", "mangalek", "--lang", "ar", "--page", "1", "--q", "solo"],
+  ["search", "--kind", "manga", "--source", "mangaswat", "--lang", "ar", "--page", "1", "--q", "solo"],
+  ["search", "--kind", "comic", "--source", "xoxocomics", "--lang", "en", "--page", "1", "--q", "batman"],
+  ["search", "--kind", "novel", "--source", "novelphoenix", "--lang", "en", "--page", "1", "--q", "shadow"],
+  ["search", "--kind", "classic", "--source", "gutenberg", "--lang", "en", "--page", "1", "--q", "christmas carol"],
+  ["search", "--kind", "classic", "--source", "shamela", "--lang", "ar", "--page", "1", "--q", "كليلة"],
+];
+
+async function warmReadShelves() {
+  if (process.env.ABYSS_WARM_READ === "0" || !CENIMA_PY) return;
+  await Promise.allSettled(READ_SHELF_WARM.map((args) => cachedReader(args.join("\u0001"), args, 90000)));
+  console.log("[read] warmed shelves");
+}
+
 async function titleFromTMDB(id, type, lang = TMDB_LANG) {
   try {
     if (/^tt\d+$/i.test(String(id))) {
@@ -5395,6 +5413,9 @@ server.listen(PORT, HOST, () => {
         .catch(() => {});
     }, 45000).unref?.();
   }
+
+  // Warm the Read shelves after the heavier boot work settles.
+  setTimeout(() => { warmReadShelves().catch(() => {}); }, 75000).unref?.();
 
   // Warm the Manga Lek Chrome helper off the request path.
   if (process.env.ABYSS_LEK !== "0") setTimeout(startLekSolver, 1200).unref?.();
