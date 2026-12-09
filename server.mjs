@@ -20,6 +20,7 @@ import { lookup } from "node:dns/promises";
 import { readFile, mkdir, writeFile, rename, readdir } from "node:fs/promises";
 import { readFileSync, existsSync, openSync } from "node:fs";
 import { spawn } from "node:child_process";
+import { Readable } from "node:stream";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
@@ -282,11 +283,11 @@ const SEARCH_ROWS = new Set(ROWS.map((r) => r.id));
 /* ------------------------------------------------------------------ */
 
 const PROVIDERS = {
-  // Curated: only sources that answered with real streams in testing (Oct 2026).
-  // Everything else in providers/ is kept for reference but disabled.
-  movie: ["akwam", "aflaam", "flixmomo", "cimacloud", "ako", "krtoon", "carateen"],
-  series: ["akwam", "3isk", "flixmomo", "cimacloud", "aia2tv", "alooy", "qdrama", "shahidwbas", "ako", "krtoon", "carateen"],
-  anime: ["anicli", "flixmomo", "krtoon"],
+  // Arabic-first: EgyDead (egydead.ca API) and EgyBest (egybesttv.net) only.
+  // Both are tested end-to-end and cover the largest Arabic film libraries.
+  movie: ["egydead", "egybest"],
+  series: ["egydead"],
+  anime: ["anicli"],
 };
 for (const k of Object.keys(PROVIDERS)) PROVIDERS[k] = [...new Set(PROVIDERS[k])];
 
@@ -2791,23 +2792,15 @@ async function runProviders({ id, type, season, episode, title, anime, onBatch, 
     if (animeTitle) order = ["anicli", ...order.filter((p) => p !== "anicli")];
   }
 
-  // EgyDead (Cloudflare-gated): solved automatically at startup.
-  // It runs in the second batch for movies and series: Akwam answers first, then
-  // EgyDead races the other mirrors with a real browser behind it.
-  let egyTitle = "";
+  // EgyDead (egydead.ca API) is the fastest and most complete Arabic source.
+  // EgyBest runs beside it for movies; both are pure HTTP.
   if (!isAnime) {
-    egyTitle = String(title || "").trim();
-    if (!egyTitle) egyTitle = await titleFromTMDB(id, type, "en-US").catch(() => "");
-    if (egyTitle) {
-      const rest = order.filter((p) => !["egydead", "flixmomo", "akwam", "cimacloud"].includes(p));
-      // Fast, reliable first batch: VixSrc (<0.5 s) + Akwam (~4 s, 1080p MP4).
-      // CimaCloud races EgyDead/Aflaam in the second batch.
-      order = ["flixmomo", "akwam", "cimacloud", "egydead", ...rest].filter(Boolean);
-      if (native) order = [native, ...order.filter((p) => p !== native)];
-    }
+    const rest = order.filter((p) => !["egydead", "egybest"].includes(p));
+    order = ["egydead", "egybest", ...rest].filter(Boolean);
+    if (native) order = [native, ...order.filter((p) => p !== native)];
   }
-  // Dead provider ids: try title-based Arabic/DL sources only, with a short budget.
-  if (deadNative && !isAnime) order = ["akwam", "egydead"];
+  // Dead provider ids: try the Arabic title sources only, with a short budget.
+  if (deadNative && !isAnime) order = ["egydead", "egybest"];
 
   const mediaType = kind === "movie" ? "movie" : "tv";
 
@@ -2832,28 +2825,24 @@ async function runProviders({ id, type, season, episode, title, anime, onBatch, 
     // their own scraper first, alone.
     const firstSize = i === 0 ? (native ? 1 : isAnime ? 1 : 2) : 3;
     let batch = i === 0 ? order.slice(0, firstSize) : order.slice(i, i + 3);
-    // EgyDead is a late fallback: once a playable stream exists, don't make the
-    // user wait for its Chrome-based provider.
-    if (out.length > 0) batch = batch.filter((p) => p !== "egydead");
     if (!batch.length) break;
     let priorityCap = 8000;
     if (batch.length === 1) {
       if (batch[0] === "anicli") priorityCap = 25000;
-      else if (batch[0] === "egydead") priorityCap = 16000;
+      else if (batch[0] === "egydead") priorityCap = 18000;
+      else if (batch[0] === "egybest") priorityCap = 18000;
       else if (batch[0] === "ako") priorityCap = 24000;
       else if (prefix && batch[0] === prefix) priorityCap = 12000; // native scraper
-      else if (batch[0] === "akwam") priorityCap = 9000;
     }
     let batchCap = 8000;
     if (batch.length > 1) {
-      if (batch.includes("akwam") && batch.includes("flixmomo")) batchCap = 12000;
-      else if (batch.includes("egydead")) batchCap = out.length ? 16000 : 40000;
+      if (batch.includes("egydead") || batch.includes("egybest")) batchCap = 18000;
     }
     const cap = Math.min(
       batch.length === 1 ? priorityCap : batchCap,
       Math.max(1200, budget - Date.now()),
     );
-    const settleMs = batch.includes("egydead") ? 8000 : batch.includes("akwam") ? 9000 : 5000;
+    const settleMs = batch.includes("egydead") || batch.includes("egybest") ? 9000 : 5000;
     i += i === 0 ? firstSize : 3;
     batchesRun += 1;
 
@@ -2880,8 +2869,6 @@ async function runProviders({ id, type, season, episode, title, anime, onBatch, 
         let work;
         if (pid === "anicli") {
           work = withTimeout(animeStreams({ title: animeTitle, episode: episode ?? 1, movie: kind === "movie" }), cap);
-        } else if (pid === "egydead") {
-          work = withTimeout(egydeadStreams({ title: egyTitle, type: kind, season, episode }), cap);
         } else {
           const mod = loadProvider(pid);
           if (!mod || typeof mod.getStreams !== "function") {
@@ -2894,7 +2881,7 @@ async function runProviders({ id, type, season, episode, title, anime, onBatch, 
           const episodeLevelId = /watch\.php|[?&]vid=/i.test(String(id)) || prefix === "qdrama";
           const sArg = episodeLevelId ? null : season ?? null;
           const eArg = episodeLevelId ? null : episode ?? null;
-          work = withTimeout(mod.getStreams(id, mediaType, sArg, eArg), cap)
+          work = withTimeout(mod.getStreams(id, mediaType, sArg, eArg, { title }), cap)
             .then((streams) => (streams || [])
               .map((s) => cleanStream(s, pid))
               .filter(Boolean)
@@ -3015,24 +3002,9 @@ async function resolveStreams(args) {
 }
 
 function buildEmbeds(id, type, season, episode) {
-  if (!/^tt\d+$/i.test(String(id))) return [];
-  const movie = type === "movie";
-  const s = season || 1;
-  const e = episode || 1;
-  return [
-    ["VidSrc", movie ? `https://vidsrc.to/embed/movie/${id}` : `https://vidsrc.to/embed/tv/${id}/${s}/${e}`],
-    ["VidLink", movie ? `https://vidlink.pro/movie/${id}` : `https://vidlink.pro/tv/${id}/${s}/${e}`],
-    ["VidSrc XYZ", movie ? `https://vidsrc.xyz/embed/movie?imdb=${id}` : `https://vidsrc.xyz/embed/tv?imdb=${id}&season=${s}&episode=${e}`],
-    ["2Embed", movie ? `https://www.2embed.cc/embed/${id}` : `https://www.2embed.cc/embedtv/${id}&s=${s}&e=${e}`],
-    ["EmbedSU", movie ? `https://embed.su/embed/movie/${id}` : `https://embed.su/embed/tv/${id}/${s}/${e}`],
-    ["VidSync", movie ? `https://vidsync.live/embed/movie/${id}` : `https://vidsync.live/embed/tv/${id}/${s}/${e}`],
-    ["CineSrc", movie ? `https://cinesrc.st/embed/movie/${id}` : `https://cinesrc.st/embed/tv/${id}/${s}/${e}`],
-    ["LordFlix", movie ? `https://lordflix.org/embed/movie/${id}` : `https://lordflix.org/embed/tv/${id}/${s}/${e}`],
-    ["MultiEmbed", movie ? `https://multiembed.mov/?video_id=${id}&tmdb=0` : `https://multiembed.mov/?video_id=${id}&tmdb=0&s=${s}&e=${e}`],
-    ["VidSrcPM", movie ? `https://vidsrc.pm/embed/movie/${id}` : `https://vidsrc.pm/embed/tv/${id}/${s}/${e}`],
-    ["VidBinge", movie ? `https://vidbinge.dev/embed/movie/${id}` : `https://vidbinge.dev/embed/tv/${id}/${s}/${e}`],
-    ["MoviesAPI", movie ? `https://moviesapi.club/movie/${id}` : `https://moviesapi.club/tv/${id}-${s}-${e}`],
-  ].map(([name, url]) => ({ name, url }));
+  // ABYSS intentionally exposes only its two tested Arabic sources. Third-party
+  // embed mirrors were unreliable and added 12 dead iframes to every title.
+  return [];
 }
 
 /* ------------------------------------------------------------------ */
@@ -3696,6 +3668,61 @@ function proxyHlsText(text, base, referer) {
     .join("\n");
 }
 
+async function proxyFetch(req, res, target, headers) {
+  let up;
+  try {
+    up = await fetch(target.href, {
+      headers,
+      redirect: "follow",
+      signal: AbortSignal.timeout(30000),
+    });
+  } catch {
+    return false;
+  }
+  const type = String(up.headers.get("content-type") || "");
+  const isPlaylist = /mpegurl/i.test(type) || /\.(m3u8|txt)(\?|$)/i.test(target.pathname);
+  if (isPlaylist) {
+    const text = await up.text().catch(() => "");
+    if (!text.includes("#EXTM3U")) return false;
+    const finalUrl = (() => { try { return new URL(up.url || target.href); } catch { return target; } })();
+    const body = preferAudio(proxyHlsText(text, finalUrl, headers.Referer));
+    res.writeHead(200, {
+      "Content-Type": "application/vnd.apple.mpegurl",
+      "Content-Length": Buffer.byteLength(body),
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      "Referrer-Policy": "no-referrer",
+    });
+    res.end(body);
+    return true;
+  }
+  if (/^(text\/html|application\/xhtml|image\/)/i.test(type)) return false;
+  if (!up.ok && up.status !== 206) return false;
+  const pass = {};
+  for (const key of ["content-type", "content-length", "content-range", "accept-ranges", "last-modified"]) {
+    const value = up.headers.get(key);
+    if (value) pass[key] = value;
+  }
+  if (new URL(req.url || "/", "http://localhost").searchParams.get("dl") === "1") {
+    const name = decodeURIComponent(target.pathname.split("/").pop() || "video.mp4").replace(/["\\]/g, "");
+    pass["Content-Disposition"] = `attachment; filename="${name}"`;
+  }
+  res.writeHead(up.status || 200, {
+    ...pass,
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    "Referrer-Policy": "no-referrer",
+  });
+  if (!up.body) {
+    res.end();
+    return true;
+  }
+  Readable.fromWeb(up.body).pipe(res);
+  return true;
+}
+
 async function proxyStream(req, res, src) {
   let target;
   try { target = new URL(src); } catch { return json(res, 400, { error: "bad url" }); }
@@ -3720,6 +3747,15 @@ async function proxyStream(req, res, src) {
     if (Number.isFinite(start) && start >= 0) headers.Range = `bytes=${start}-${start + CHUNK - 1}`;
   }
 
+  // Some CDNs (egybestvid, streamwish mirrors) reject Node's TLS fingerprint
+  // with a 403 HTML page while undici's fetch is accepted. Playlists always go
+  // through fetch; other requests retry with fetch if the socket path is blocked.
+  const looksPlaylist = /\.(m3u8|txt)(\?|$)/i.test(target.pathname);
+  if (looksPlaylist) {
+    if (await proxyFetch(req, res, target, headers)) return;
+    return json(res, 415, { error: "unsupported content" });
+  }
+
   try {
     let upstream;
     try {
@@ -3741,6 +3777,11 @@ async function proxyStream(req, res, src) {
     // Never serve third-party HTML from the ABYSS origin: that turns the proxy
     // into a same-origin XSS surface.
     const upstreamType = String(upstream.headers["content-type"] || "");
+    if (upstream.statusCode === 403 || /^(text\/html|application\/xhtml)/i.test(upstreamType)) {
+      upstream.resume();
+      if (await proxyFetch(req, res, target, headers)) return;
+      if (upstream.statusCode === 403) return json(res, 502, { error: "upstream blocked" });
+    }
     if (/^(text\/html|application\/xhtml)/i.test(upstreamType)) {
       upstream.resume();
       return json(res, 415, { error: "unsupported content" });
@@ -5457,7 +5498,7 @@ server.listen(PORT, HOST, () => {
   console.log(`  NVIDIA smart search: ${NV_KEY ? "on" : "off (set NVIDIA_API_KEY)"}`);
   console.log(`  TMDB cast: ${TMDB_KEY ? "on" : "off"}`);
   console.log(`  cenima bridge: ${CENIMA_PY ? path.basename(CENIMA_PY) : "off"}`);
-  console.log(`  EgyDead (Cloudflare): ${egydeadCookie() ? "cookie ready" : "refreshing in background"}\n`);
+  console.log(`  video sources: EgyDead, EgyBest\n`);
 
   // Warm only the lightweight suggestion index. The old browse warm-up fanned
   // out to ~60 upstream calls on 0.2 vCPU and is no longer on the main path.
@@ -5501,9 +5542,6 @@ server.listen(PORT, HOST, () => {
 
   // Warm the Manga Lek Chrome helper off the request path.
   if (process.env.ABYSS_LEK !== "0") setTimeout(startLekSolver, 1200).unref?.();
-
-  // Solve EgyDead's Cloudflare challenge once at startup, off the request path.
-  if (!egydeadCookie()) setTimeout(() => { refreshEgydeadCookie().catch(() => {}); }, 800).unref?.();
 });
 
 

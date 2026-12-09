@@ -53,43 +53,28 @@ Worldwide items use TMDB ids; providers and embed resolvers accept them directly
 
 ## Providers
 
-Tested against the full provider set; only these returned real streams from this
-network, so the rest stay on disk but are no longer probed:
+Only the two Arabic libraries that consistently return playable streams are
+enabled for films and series. Everything else stays in `providers/_disabled/`
+and is never probed.
 
 | Provider | What it returns | Time |
 |---|---|---|
-| **Akwam** | 9 MP4 renditions, Arabic hard-subs | ~4 s |
-| **CimaCloud** | EgyBest HLS 1080p/720p, validated playability | ~3–5 s |
-| **Alooy TV** | Turkish/Gulf/Arabic series, dubbed Arabic HLS (native ids) | ~1.2 s |
-| **AKO Arabic** | 11 upstream Arabic sources (ShoofLive, ShoofVod, TXCima, KStarDima, ArabSeed…) 480p/320p MP4 + HLS | ~7–11 s |
-| **Krtoon Zaman** | Arabic cartoons/anime: 2,293 series + 1,607 films, HLS/MP4 from Uqload | ~1–3 s |
-| **Carateen** | Arabic movies/series/anime direct 1080p HLS (3rabi source) | ~0.5–1.7 s |
-| **QDrama** | Asian drama HLS from its own watch pages | ~1.4–2.5 s |
-| **ShahidWBas** | Ramadan series HLS from its own watch pages | ~0.6–2.2 s |
-| **Asia2TV** | Asian drama HLS (native ids) | ~1–2 s |
-| **Aflaam** | 3 MP4 renditions (movies) | ~7 s |
-| **3isk** | 1080p HLS for Arabic series | ~1–2 s |
-| **ani-cli-arabic** | Anime Slayer 720p/480p MP4, Stardima Arabic dub | ~8–12 s |
-| **EgyDead** | HLS; curl_cffi fast path + real Chrome fallback | **~2–3 s** fast, 10–35 s Chrome fallback, cached |
-| **VixSrc** (via FlixMomo) | signed HLS, multi-audio + subtitle renditions | ~0.3 s |
-| **MovieBox** | **subtitles only** — real Arabic SRTs, keyless; `play-info` returns a 23 s decoy | ~1.8 s |
+| **EgyDead** | Arabic films and series, HLS. Uses the public `egydead.ca` JSON API (XSRF cookie, no Cloudflare) | ~1–4 s |
+| **EgyBest** | Arabic films, HLS. `egybesttv.net` search + player pages, with the packed player unpacked locally | ~1–5 s |
+| **ani-cli-arabic** | Anime only: Anime Slayer / Stardima HLS/MP4 | ~8–12 s |
 
-Resolution is Arabic-first but speed-aware: **VixSrc + Akwam run together in the
-first batch** (VixSrc answers in <0.5 s, Akwam's 1080p MP4 in ~4 s). EgyDead and
-Aflaam run only as the second batch when the first did not produce enough.
-Provider-native ids (`alooy_…`, `akwam_…`, `3isk_…`, `aia2tv_…`) go straight to their
-own source. Results are cached for 6 minutes (EgyDead for 10) and a provider that
-times out twice is benched for 10 minutes. Measured cold: **Dark Knight 1.3 s**,
-**Arcane 2.4 s**, **Inception 4.5 s with 10 streams including Akwam 1080p**;
-warm resolves are instant. Cinemana and CEE need an Iraqi network; the other
-Arabic scrapers returned nothing at all. Hovering «شاهد الآن» on a title page
-also warms the stream cache before the click.
+- **Resolution order** — movies race `EgyDead` and `EgyBest`; series and episodes
+  use `EgyDead`. Catalog ids that came from a disabled scraper (`egybet_…`) are
+  routed to the same in-house title search.
+- **Verified** — `Fight Club`, `FROM S1E1`, `Spider-Man: Brand New Day` and
+  `Omega 2026` all resolve to a playable HLS manifest; EgyDead answers in 1–3 s,
+  EgyBest's direct catalog pages in under 4 s.
+- **Caching** — resolutions are cached for 6 minutes; a provider that times out
+  twice is benched for 10 minutes.
+- **Subtitles** are still supplied by MovieBox (Arabic SRTs, keyless) and the
+  player's own Arabic subtitle track where the source includes one.
 
-Tested against **Game of Thrones, Breaking Bad and The Last of Us**: only
-**Akwam, Alooy TV, 3isk, VixSrc** and **EgyDead** produced real series
-streams, so the other **54 provider files were moved to `providers/_disabled/`**
-(reversible) and removed from the runtime lists. TuktukCima "worked" but returned
-IMDb trailers, not episodes, so it was disabled too.
+Hovering «شاهد الآن» on a title page warms the stream cache before the click.
 
 ## Read — novels, manga, comics & classics
 
@@ -102,6 +87,7 @@ ABYSS now has a native reading library at `#/read`, with no iframe and no extern
 - **Manga Lek** — the deepest Arabic manga/manhwa catalog. Catalog and search use the site's open Madara endpoint; details, chapter lists and chapter pages use a warm Chrome helper (`tools/lek_solver.py`) that clears Cloudflare's managed challenge. Covers and page images are proxied with the Manga Lek referer.
 - **Manga Lek helper** — the server starts `tools/lek_solver.py` automatically. It needs Playwright and Google Chrome (`pip install playwright`). It opens a real Chrome window (positioned off-screen) once, then reuses the session. Set `ABYSS_LEK=0` to disable it, or run `python tools/lek_solver.py` yourself.
 - **Reader** — text reader with saved progress, or vertical manga reader with proxied page images. `tools/reader_server.py` keeps one Python worker warm for shelves and chapters; set `ABYSS_READER_SERVER=0` to fall back to one-shot processes.
+- **Instant chapters** — the detail page and the open chapter warm the next chapter in the background, and `readerCall` memoises shelf/chapter responses for 2–5 minutes, so next/previous and back navigation render in well under 150 ms.
 - **Library** — `Continue reading` on the home page and `#/read`; progress is stored in the browser under `abyss:reading`.
 - **Images** — page and cover images are proxied by `/api/read/image` with the correct referer, so hotlink protection and CORS do not break the reader. Add `&w=860` to have the reader worker resize and convert to WebP (cached in `data/image-cache`, 7 days). Set `ABYSS_IMAGE_RESIZE=0` to serve originals.
 - **Build** — `npm run build:assets` regenerates `public/js/app.min.js` and `public/css/abyss.min.css`. Rebuild and bump `?v=` after editing the source files.
@@ -125,8 +111,9 @@ request can take ~20 seconds while Cloudflare clears; later requests are fast.
 English NovelPhoenix chapters have a **ترجمة للعربية** button in the reader.
 Translation runs in a background job on the server, so long chapters do not need
 to hold one browser request open. The completed Arabic is stored under
-`data/translations/` and reopening the chapter reuses it without another NVIDIA
-call.
+`data/translations/`, and the browser also keeps a copy in `localStorage`, so
+reopening a chapter applies the saved translation instantly and never calls
+NVIDIA twice.
 
 ```bash
 # .env (server-side only)
@@ -145,8 +132,8 @@ NVIDIA_TRANSLATION_MODEL=nvidia/nemotron-3-ultra-550b-a55b
   segment as context. Truncated responses are retried in smaller pieces.
 - If `NVIDIA_API_KEY` is missing, the endpoint returns a clear configuration
   error and the English reader remains untouched.
-- Mount `data/` as a volume in production; otherwise translations are lost on
-  redeploy like the rest of the app's local data.
+- Mount `data/` as a volume in production; otherwise the server-side translation
+  cache is lost on redeploy (browsers keep their own saved copies).
 
 ## Addon integrations
 

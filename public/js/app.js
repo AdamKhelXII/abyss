@@ -656,8 +656,8 @@ function sourcesBand() {
         </div>
         <div class="srcgrid">
           ${[
-            ["Akwam", "Arabic · 1080p"], ["Movies", "Arabic · Multiple versions"],
-            ["VixSrc", "Global · HLS"], ["NVIDIA NIM", "Smart search"],
+            ["EgyDead", "Arabic · Films & series"], ["EgyBest", "Arabic · Films"],
+            ["ani-cli", "Anime · Direct HLS"], ["NVIDIA NIM", "Smart search"],
           ].map(([n, t]) => `<div class="srcitem"><b>${n}</b><span>${t}</span></div>`).join("")}
         </div>
       </div>
@@ -850,7 +850,7 @@ async function viewHome() {
     railSection("New Arabic series", "Arabic", latestSeries.slice(0, 18), "#/browse/series"),
     railSection("Anime", "Subtitled", anime.slice(0, 18), "#/browse/anime"),
     railSection("Trending in Arabic", "Trending", trending.slice(0, 18), "#/browse/movie"),
-    railSection("Akwam", "Akwam", akwam.slice(0, 18), "#/browse/movie"),
+    railSection("Arabic movies", "Arabic", akwam.slice(0, 18), "#/browse/movie"),
     sourcesBand(),
   ].join("");
 
@@ -1822,7 +1822,7 @@ async function viewWatch(id, params) {
   const keyOf = (s) => `${s.provider}|${s.quality}|${s.type}`;
   const remembered = localStorage.getItem(qualityKey);
 
-  const PNAME = { akwam: "Akwam", aflaam: "Aflaam", flixmomo: "FlixMomo", cimacloud: "CimaCloud", ako: "AKO", krtoon: "Classic Cartoons", carateen: "Cartoons", alooy: "Alwy", qdrama: "Q-Drama", shahidwbas: "Shahid", myseed: "MySeed", aia2tv: "Asia2TV", cinemana: "Cinemana", cee: "CEE", "3isk": "3isk", egydead: "EgyDead", anim3rb: "Anime3rb", anime4up: "Anime4Up", witanime: "WitAnime", animerco: "Animerco", anicli: "ani-cli Arabic" };
+  const PNAME = { egydead: "EgyDead", egybest: "EgyBest", anicli: "ani-cli Arabic", flixmomo: "FlixMomo", cimacloud: "CimaCloud", krtoon: "Classic Cartoons", cinemana: "Cinemana" };
   const PRANK = { akwam: 0, aflaam: 1, flixmomo: 2 };
   let list = [];
   let autoEmbed = false;
@@ -1868,7 +1868,9 @@ async function viewWatch(id, params) {
 
     if (!groups.length) return;
 
-    hint.textContent = `${list.length} ${list.length === 1 ? "direct link" : "direct links"} · ${embeds.length} in alternative players`;
+    hint.textContent = embeds.length
+      ? `${list.length} ${list.length === 1 ? "direct link" : "direct links"} · ${embeds.length} in alternative players`
+      : `${list.length} ${list.length === 1 ? "direct link" : "direct links"}`;
 
     // Preserve the current selection across progressive re-renders.
     const pressed = box.querySelector('.source[aria-pressed="true"]');
@@ -3534,21 +3536,9 @@ async function viewParty(code) {
 
 const SOURCES = {
   "Live content": [
-    ["akwam", "Akwam", "Arabic · 1080p · Built-in subtitles"],
-    ["aflaam", "Aflaam", "Arabic · 1080p / 720p / 480p"],
-    ["flixmomo", "FlixMomo", "Global · HLS · Multiple audio tracks"],
-    ["carateen", "Carateen", "Movies, series and anime · 1080p HLS"],
-    ["krtoon", "Classic Cartoons", "Arabic cartoons & anime · HLS/MP4 · 2,293 series + 1,607 movies"],
-    ["ako", "AKO Arabic", "11 Arabic sources · MP4/HLS · ShoofLive, ShoofVod, TXCima"],
-    ["cimacloud", "CimaCloud", "EgyBest · HLS 1080p · Egypt/Arabic"],
-    ["alooy", "Alwy TV", "Dubbed Turkish series · HLS"],
-    ["qdrama", "Q-Drama", "Asian drama · HLS"],
-    ["shahidwbas", "Shahid", "Ramadan series · HLS"],
-    ["aia2tv", "Asia2TV", "Asian drama · HLS"],
-    ["3isk", "3isk", "Arabic series · 1080p HLS"],
+    ["egydead", "EgyDead", "Arabic films & series · HLS · Largest library"],
+    ["egybest", "EgyBest", "Arabic films · HLS · Deep catalog"],
     ["anicli", "ani-cli-arabic", "Anime · Anime Slayer / Stardima"],
-    ["egydead", "EgyDead", "Chrome Auto · HLS 1080p"],
-    ["cenima", "Cinema bridge (optional)", "Local cenima-cli bridge"],
   ],
   "Data": [
     ["tmdb", "TMDB", "Global catalog · Cast & crew", "https://www.themoviedb.org"],
@@ -3660,21 +3650,43 @@ function readCover(item) {
   return `${fallback}<img src="${readImage(item.cover, 342)}" alt="${esc(item.title || "")}" loading="lazy" decoding="async" onerror="this.remove()" />`;
 }
 
+const readerMemo = new Map();
+const readerInflight = new Map();
+
 async function readerCall(action, payload) {
-  let res;
-  try {
-    res = await fetch(`/api/read/${action}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(45000),
-    });
-  } catch {
-    throw new Error("The library is taking too long to respond. Check your connection and try again.");
+  const memoable = action !== "translate" && action !== "status";
+  const key = memoable ? `${action}\u0001${JSON.stringify(payload || {})}` : "";
+  if (memoable) {
+    const hit = readerMemo.get(key);
+    if (hit && Date.now() - hit.at < (action === "content" ? 300000 : 120000)) return hit.value;
+    const running = readerInflight.get(key);
+    if (running) return running;
   }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || "Reader request failed");
-  return data;
+  const task = (async () => {
+    let res;
+    try {
+      res = await fetch(`/api/read/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(45000),
+      });
+    } catch {
+      throw new Error("The library is taking too long to respond. Check your connection and try again.");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Reader request failed");
+    if (memoable) {
+      if (readerMemo.size > 40) readerMemo.clear();
+      if (!data.error) readerMemo.set(key, { at: Date.now(), value: data });
+    }
+    return data;
+  })();
+  if (memoable) {
+    readerInflight.set(key, task);
+    task.then(() => readerInflight.delete(key), () => readerInflight.delete(key));
+  }
+  return task;
 }
 
 function readShelf() {
@@ -3948,6 +3960,14 @@ async function viewReadDetail(params) {
       row.hidden = value && !row.dataset.title.includes(value);
     });
   });
+  if (startChapter && !startExternal && continueChapter) {
+    const warm = () => {
+      const lang = params.get("lang") || (source === "shamela" || source === "mangaswat" || source === "mangalek" ? "ar" : "en");
+      readerCall("content", { kind: info.kind, source, id: info.id, chapter: continueChapter, lang }).catch(() => {});
+    };
+    if (window.requestIdleCallback) window.requestIdleCallback(warm, { timeout: 1500 });
+    else setTimeout(warm, 800);
+  }
 }
 
 function cleanChapterTitle(title, novelTitle) {
@@ -4060,7 +4080,8 @@ function wireChapterTranslation({ content, id, chapter, displayTitle }) {
       localStorage.setItem(cacheKey, JSON.stringify(record));
     } catch {
       try {
-        Object.keys(localStorage).filter((k) => k.startsWith("abyss:tr:")).forEach((k) => localStorage.removeItem(k));
+        const keys = Object.keys(localStorage).filter((k) => k.startsWith("abyss:tr:"));
+        keys.slice(0, Math.ceil(keys.length / 2)).forEach((k) => localStorage.removeItem(k));
         localStorage.setItem(cacheKey, JSON.stringify(record));
       } catch {}
     }
@@ -4203,6 +4224,14 @@ async function viewReadContent(params) {
     </div>`;
   if (isNovel) wireChapterTranslation({ content, id, chapter, displayTitle });
   window.scrollTo({ top: 0, behavior: "auto" });
+  if (next && !isManga) {
+    const warmNext = () => {
+      const lang = params.get("lang") || (source === "shamela" || source === "mangaswat" || source === "mangalek" ? "ar" : "en");
+      readerCall("content", { kind, source, id, chapter: next.id, lang }).catch(() => {});
+    };
+    if (window.requestIdleCallback) window.requestIdleCallback(warmNext, { timeout: 1200 });
+    else setTimeout(warmNext, 700);
+  }
 }
 
 async function viewCalendar() {
