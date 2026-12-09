@@ -175,7 +175,10 @@ async function findPage(id, mediaType, season, episode, context = {}) {
     const searchable = name.replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
     const phrase = normalize(name);
     if (!searchable) continue;
-    if (mediaType !== "movie" && episode) queries.push(`${searchable} الحلقة ${episode}`);
+    if (mediaType !== "movie" && episode) {
+      queries.push(`${searchable} الحلقة ${episode}`);
+      if (season) queries.push(`${searchable} الموسم ${season} الحلقة ${episode}`);
+    }
     queries.push(searchable);
     if (year) queries.push(`${searchable} ${year}`);
     if (phrase) queries.push(phrase);
