@@ -4048,10 +4048,29 @@ function wireChapterTranslation({ content, id, chapter, displayTitle }) {
     tools.setAttribute("aria-busy", String(value));
   };
 
+  const cacheKey = `abyss:tr:v2:${id}:${chapter}:ar`;
+  const readCache = () => {
+    try {
+      const value = JSON.parse(localStorage.getItem(cacheKey) || "null");
+      return value && Array.isArray(value.blocks) ? value : null;
+    } catch { return null; }
+  };
+  const saveCache = (record) => {
+    try {
+      localStorage.setItem(cacheKey, JSON.stringify(record));
+    } catch {
+      try {
+        Object.keys(localStorage).filter((k) => k.startsWith("abyss:tr:")).forEach((k) => localStorage.removeItem(k));
+        localStorage.setItem(cacheKey, JSON.stringify(record));
+      } catch {}
+    }
+  };
+
   const applyTranslation = (record, cached = false) => {
     translation = record;
     view = "ar";
     render();
+    saveCache(record);
     translateBtn.hidden = true;
     retranslateBtn.hidden = false;
     langToggle.hidden = false;
@@ -4081,6 +4100,13 @@ function wireChapterTranslation({ content, id, chapter, displayTitle }) {
 
   const translate = async (force = false) => {
     if (busy) return;
+    if (!force) {
+      const saved = readCache();
+      if (saved) {
+        applyTranslation(saved, true);
+        return;
+      }
+    }
     setBusy(true);
     setStatus(force && translation ? "جارٍ تحديث الترجمة…" : "جارٍ ترجمة الفصل… قد يستغرق دقيقة أو أكثر.");
     try {
