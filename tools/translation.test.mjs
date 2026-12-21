@@ -20,13 +20,17 @@ import {
   translationDir,
   translationKey,
   validateTranslation,
+  scriptProblem,
 } from "./translation.mjs";
 
 test("centralized prompt is the Arabic literary prompt", () => {
   assert.match(TRANSLATION_SYSTEM_PROMPT, /مترجم أدبي محترف/);
   assert.match(TRANSLATION_SYSTEM_PROMPT, /النص الإنجليزي المرفق هو المرجع للمعنى/);
-  assert.equal(TRANSLATION_PROMPT_VERSION, "ar-v2");
-  assert.equal(DEFAULT_TRANSLATION_MODEL, "nvidia/nemotron-3-ultra-550b-a55b");
+  assert.equal(TRANSLATION_PROMPT_VERSION, "ar-v3");
+  assert.equal(DEFAULT_TRANSLATION_MODEL, "qwen/qwen4-35b-a3b");
+  // Arabic punctuation and dialogue marks are spelled out, and metadata must not be echoed.
+  assert.match(TRANSLATION_SYSTEM_PROMPT, /«»/);
+  assert.match(TRANSLATION_SYSTEM_PROMPT, /لا تكرر اسم الرواية أو عنوان الفصل/);
 });
 
 test("NVIDIA body uses the documented non-reasoning request shape", () => {
@@ -52,17 +56,29 @@ test("user message carries metadata and clearly brackets the source", () => {
     sourceText: "A frail young man sat on a bench.",
   });
   assert.match(message, /^Translate the English source below into Arabic/m);
-  assert.match(message, /NOVEL: Shadow Slave/);
-  assert.match(message, /CHAPTER: Chapter 1/);
+  assert.match(message, /<metadata>[^\n]*never output[^\n]*\nNovel: Shadow Slave\nChapter: Chapter 1\n<\/metadata>/);
   assert.match(message, /<source_to_translate>\nA frail young man sat on a bench\.\n<\/source_to_translate>/);
   assert.match(message, /Return only the complete Arabic translation/);
 
   const noMeta = buildUserMessage({ sourceText: "Hello." });
-  assert.doesNotMatch(noMeta, /NOVEL:/);
-  assert.doesNotMatch(noMeta, /CHAPTER:/);
+  assert.doesNotMatch(noMeta, /<metadata>/);
+  assert.doesNotMatch(noMeta, /Chapter:/);
 
   const segment = buildUserMessage({ sourceText: "Hello.", segment: 2, totalSegments: 3 });
-  assert.match(segment, /SEGMENT: 2 of 3/);
+  assert.match(segment, /Segment: 2 of 3/);
+});
+
+test("echoed metadata lines are dropped, real headings are kept", () => {
+  const echoed = parseTranslatedBlocks("**الرواية: العبد الظلّي**\n**الفصل: الفصل 1**\n\nكان شابٌ يجلس.\n\nلكنه قرر.", [{ type: "paragraph" }, { type: "paragraph" }]);
+  assert.deepEqual(echoed.map((b) => b.text), ["كان شابٌ يجلس.", "لكنه قرر."]);
+  const heading = parseTranslatedBlocks("الفصل 1: يبدأ الكابوس\n\nنص.", [{ type: "heading" }, { type: "paragraph" }]);
+  assert.deepEqual(heading.map((b) => b.text), ["الفصل 1: يبدأ الكابوس", "نص."]);
+});
+
+test("script check catches untranslated English and CJK, allows system windows", () => {
+  assert.equal(scriptProblem("حدّق ساني في الرون العائم أمام عينيه طويلاً. «لا بد أنك تمزح»، تمتم بصوت خافت. [Rank: Dormant]"), "");
+  assert.equal(scriptProblem("stared at the rune floating in front of his eyes. لم تلق نيفيس نظرة عليه، thought bitterly. هي على حق."), "latin");
+  assert.equal(scriptProblem("噩梦 لم يبدأ حتى"), "cjk");
 });
 
 test("chunking stays ordered and respects paragraph boundaries", () => {

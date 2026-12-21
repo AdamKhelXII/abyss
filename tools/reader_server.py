@@ -126,9 +126,22 @@ class Handler(BaseHTTPRequestHandler):
                 headers = {"User-Agent": IMAGE_UA, "Accept": "image/avif,image/webp,*/*"}
                 if referer:
                     headers["Referer"] = referer
-                upstream = requests.get(url, headers=headers, timeout=30)
-                upstream.raise_for_status()
-                image = Image.open(io.BytesIO(upstream.content))
+                content = None
+                try:
+                    upstream = requests.get(url, headers=headers, timeout=30)
+                    upstream.raise_for_status()
+                    content = upstream.content
+                except Exception:
+                    # Cloudflare-walled image hosts (XOXO, Manga Lek mirrors):
+                    # fetch through the warm Chrome helper's cleared session.
+                    solver = os.environ.get("ABYSS_LEK_SOLVER", "http://127.0.0.1:8790").rstrip("/")
+                    data = requests.post(f"{solver}/binary", json={"url": url}, timeout=120).json()
+                    if not data.get("base64"):
+                        raise RuntimeError(data.get("error") or "image fetch failed")
+                    import base64
+
+                    content = base64.b64decode(data["base64"])
+                image = Image.open(io.BytesIO(content))
                 if width and image.width > width:
                     height = max(1, round(image.height * width / image.width))
                     image = image.resize((width, height), Image.Resampling.LANCZOS)

@@ -4,13 +4,12 @@ node_modules/
 *.log
 .taste-skill/
 __pycache__/
-data/chrome-profile/
-data/egydead.cookie
-data/egydead.ua
-data/.chrome.lock
 data/lek-profile/
 data/lek-cache/
-data/translations/
 data/image-cache/
+data/translations/
+data/manga-translations/
+data/sync/
 data/gutenberg/
 data/search-index.json
+data/abyss-server.pid

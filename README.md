@@ -17,9 +17,9 @@ reader bridge.
 
 ## Deploy
 
-`DEPLOY.md` compares the free options (home tunnel, Oracle Always Free, Render
-demo) and includes a `Dockerfile`, `render.yaml` and a systemd unit. The server
-reports `GET /api/health` for uptime checks.
+`DEPLOY.md` compares the free options (home tunnel, Oracle Always Free,
+Northflank) and includes a `Dockerfile` and a systemd unit. The server reports
+`GET /api/health` for uptime checks.
 
 ## Features
 
@@ -29,16 +29,19 @@ reports `GET /api/health` for uptime checks.
 | **Library** | Genre / decade / language / A-Z filters, rating/newest sort, infinite 60-card chunks, empty-filter recovery |
 | **Discovery** | Similar titles, trailer modal, where-to-watch by country (TMDB + JustWatch), Top 10 rail, person pages, **TMDB collections (السلسلة)**, personalised «لأنك شاهدت», release calendar, instant summary (local, upgraded by on-device AI / NVIDIA) |
 | **Library** | Profiles with PIN + kids filter, watchlist (قائمتي), continue watching, resume playback, progress bars, **opt-in cross-device sync (code, merges newest progress)** |
-| **UI** | Command palette (`Ctrl/Cmd+K`), `?` shortcuts sheet, **Arabic voice search (ar-SA)**, **spatial navigation for remotes**, **PWA share target**, subtitle size/background controls, settings panel, watch-history page, **installable PWA**, season/episode browser with stills, RTL-first layout |
+| **Catalogue** | Nav is Home · Movies · Series · **Arabic** · Anime · Read · Calendar · My list (`#/browse/world` redirects to Movies). Each browse page has a **Featured** tab of themed shelves and an **All titles** grid with genre chips, decade, language and sort. Shelves are defined in `SHELVES` in `public/js/app.js`: one shelf can merge several catalog rows (e.g. *Ramadan & Gulf drama* = Alwy + AKO + Shahid), interleaves sources, drops duplicates, can split Arabic-titled from subtitled foreign titles (`script`), and hides itself when empty. Search shows a **Top result** card, Movies/Series/Anime tabs with counts, and one Genre/Year/Sort toolbar |
+| **UI** | Command palette (`Ctrl/Cmd+K`) with page and settings commands, `/` to focus search, `?` shortcuts sheet, **My list page** (`#/list`, filter by kind, sort, remove), **Surprise me** (`#/surprise`, `#/surprise/anime`: a random well-rated pick from TMDB/AniList charts), **backup export/import** in Settings, search suggestions with match highlighting, removable recent searches and cleaned-up titles, sortable search results, **Arabic voice search (ar-SA)**, **spatial navigation for remotes**, **PWA share target**, subtitle size/background controls, settings panel, watch-history page, **installable PWA**, season/episode browser with stills, RTL-first layout |
 | **Playback** | progressive resolve, source preflight, stall/error failover to the next source then to an embed, autoplay next, PiP, **Media Session lock-screen controls**, **screen wake lock**, **skip intro/recap/credits via IntroDB (movies + TV) and AniSkip (anime)** with optional auto-skip, **HLS quality menu**, **playback speed**, HLS audio **and subtitle** track pickers, **keyless Arabic subtitles from MovieBox**, MP4 download |
 | **Social** | watch parties: host role, **shared source** so everyone plays the same stream, host-only control toggle, SSE sync with drift correction, chat + presence (rate-limited), share sheet |
 
 ## Design
 
-- RTL-first. Alexandria for display, IBM Plex Sans Arabic for text, one amber accent on a warm near-black ground.
-- Home: poster-led hero (backdrop + poster + one primary action), a ranked Top 10 rail, a full-bleed **spotlight** band for a second editorial pick, then the catalog rails.
-- Cards: 2:3 posters, play affordance on hover, progress bar, skeleton loading, and an ABYSS placeholder if a poster is missing.
-- Pill buttons with hover lift and press states, amber focus rings, reduced-motion respected, one select style everywhere.
+- English, left-to-right interface; Arabic titles and the Arabic reader keep their own direction.
+- One stylesheet layer (`public/css/abyss.css`): tokens at the top, then components, then one set of breakpoints. Change a token or a component in place; never append an override block.
+- Warm graphite ground, warm paper ink, one ember accent (`--accent`), gold only for ratings. Instrument Serif for titles, Geist for everything else, Literata and Noto Naskh Arabic in the reader.
+- Home: poster-led hero (backdrop + poster + two actions), a ranked Top 10 rail with serif numerals, a **spotlight** band for a second editorial pick, then the catalog rails.
+- Cards: bare 2:3 posters with the title underneath, a 2px lift and a 1.03 image zoom on hover, a play button, a progress bar, skeleton loading, and an ABYSS placeholder if a poster is missing.
+- One button pair (solid and ghost, 8px radius), one chip, one field style; ember focus rings; 44px tap targets on phones; reduced motion respected.
 - Posters heal themselves: the edge CDN retries the original URL, then the app falls back to a branded placeholder; old watch entries with empty posters are repaired from `/api/item` on the next home visit.
 
 ## Catalog
@@ -54,13 +57,13 @@ Worldwide items use TMDB ids; providers and embed resolvers accept them directly
 ## Providers
 
 Only the two Arabic libraries that consistently return playable streams are
-enabled for films and series. Everything else stays in `providers/_disabled/`
-and is never probed.
+enabled for films and series. The retired scrapers were deleted; catalog rows
+that outlive them are resolved by title through EgyDead/EgyBest.
 
 | Provider | What it returns | Time |
 |---|---|---|
 | **EgyDead** | Arabic films and series, HLS. Uses the public `egydead.ca` JSON API (XSRF cookie, no Cloudflare) | ~1–4 s |
-| **EgyBest** | Arabic films, HLS. `egybesttv.net` search + player pages, with the packed player unpacked locally | ~1–5 s |
+| **EgyBest** | Arabic films and series, HLS. `egybesttv.net` search + player pages, with the packed player unpacked locally | ~1–5 s |
 | **ani-cli-arabic** | Anime only: Anime Slayer / Stardima HLS/MP4 | ~8–12 s |
 
 - **Resolution order** — movies race `EgyDead` and `EgyBest`; series and episodes
@@ -78,21 +81,21 @@ Hovering «شاهد الآن» on a title page warms the stream cache before the
 
 ## Read — novels, manga, comics & classics
 
-ABYSS now has a native reading library at `#/read`, with no iframe and no external Folio app. Everything runs through ABYSS's own server and `tools/reader_bridge.py`.
+ABYSS has a native reading library at `#/read`, with no iframe and no external app. Everything runs through ABYSS's own server and `tools/reader_bridge.py`.
 
-- **Novels** — search, metadata, chapter lists and chapter text from NovelPhoenix.
-- **Manga / manhwa** — Manga Lek (the deepest Arabic library), WeebCentral (large English library), MangaKakalot (120k-title index), MangaSwat (Arabic API) and MangaDex (multilingual fallback).
+- **Novels** — search, metadata, chapter lists and chapter text from NovelPhoenix, NovelFull, ReadNovelFull, NOVGO and FreeWebNovel. Each source keeps its own catalog, and long novels load chapter pages on demand.
+- **Manga / manhwa** — Manga Lek (the deepest Arabic library), WeebCentral (large English library), MangaKakalot (120k-title index), MangaKatana and MangaNato (big Keiyoushi-sourced English libraries), MangaSwat (Arabic API) and MangaDex (multilingual fallback).
 - **Comics** — XOXO Comics for Western comics (DC/Marvel/indie) plus MangaDex as a fallback.
 - **Classics** — Project Gutenberg for public-domain world literature and Shamela for Arabic heritage books.
-- **Manga Lek** — the deepest Arabic manga/manhwa catalog. Catalog and search use the site's open Madara endpoint; details, chapter lists and chapter pages use a warm Chrome helper (`tools/lek_solver.py`) that clears Cloudflare's managed challenge. Covers and page images are proxied with the Manga Lek referer.
-- **Manga Lek helper** — the server starts `tools/lek_solver.py` automatically. It needs Playwright and Google Chrome (`pip install playwright`). It opens a real Chrome window (positioned off-screen) once, then reuses the session. Set `ABYSS_LEK=0` to disable it, or run `python tools/lek_solver.py` yourself.
+- **Manga Lek** — the deepest Arabic manga/manhwa catalog, ported from the [Keiyoushi Mangalek extension](https://github.com/keiyoushi/extensions-source/tree/main/src/ar/mangalek) (Madara, `MangaAjax` chapters). It uses the extension's current mirrors — `mangaleknet.com`, `lekmanga.online`, `like-manga.net`, `lekmanga.site`, `manga-leko.site` (the old `mangalik.net` redirects to the first) — with automatic mirror fallback, alternative-name search, and WP-Manga chapter-protector (AES) page decryption. Catalog and search use the site's open Madara endpoint; details, chapter lists and chapter pages use a warm Chrome helper (`tools/lek_solver.py`) that clears Cloudflare's managed challenge. Covers and page images are proxied with the Manga Lek referer.
+- **Manga Lek helper** — the server starts `tools/lek_solver.py` automatically. It needs Playwright and Google Chrome (`pip install playwright`). It opens a real Chrome window once (on-screen at `80,80`, set `ABYSS_LEK_WINDOW_POS` to move it — off-screen windows never clear Cloudflare's Turnstile widget on manga pages, and the helper clicks that checkbox automatically), then reuses the cleared session for every title. Set `ABYSS_LEK=0` to disable it, or run `python tools/lek_solver.py` yourself.
 - **Reader** — text reader with saved progress, or vertical manga reader with proxied page images. `tools/reader_server.py` keeps one Python worker warm for shelves and chapters; set `ABYSS_READER_SERVER=0` to fall back to one-shot processes.
 - **Instant chapters** — the detail page and the open chapter warm the next chapter in the background, and `readerCall` memoises shelf/chapter responses for 2–5 minutes, so next/previous and back navigation render in well under 150 ms.
 - **Library** — `Continue reading` on the home page and `#/read`; progress is stored in the browser under `abyss:reading`.
 - **Images** — page and cover images are proxied by `/api/read/image` with the correct referer, so hotlink protection and CORS do not break the reader. Add `&w=860` to have the reader worker resize and convert to WebP (cached in `data/image-cache`, 7 days). Set `ABYSS_IMAGE_RESIZE=0` to serve originals.
 - **Build** — `npm run build:assets` regenerates `public/js/app.min.js` and `public/css/abyss.min.css`. Rebuild and bump `?v=` after editing the source files.
 
-The old `#/novels` route redirects to `#/read`. The Folio Next.js app is no longer required.
+The old `#/novels` route redirects to `#/read`.
 
 ### Manga Lek helper (local)
 
@@ -102,13 +105,13 @@ The old `#/novels` route redirects to `#/read`. The Folio Next.js app is no long
 .venv/Scripts/python tools/lek_solver.py   # optional: the server starts it too
 ```
 
-The helper keeps one warm browser tab on `mangalik.net`, serves it on
+The helper keeps one warm browser tab on `mangaleknet.com` (any Keiyoushi mirror is accepted), serves it on
 `127.0.0.1:8790`, and caches detail/chapter HTML in `data/lek-cache/`. The first
 request can take ~20 seconds while Cloudflare clears; later requests are fast.
 
 ### Chapter translation (English → Arabic)
 
-English NovelPhoenix chapters have a **ترجمة للعربية** button in the reader.
+English novel chapters (NovelPhoenix, NovelFull, ReadNovelFull, NOVGO and FreeWebNovel) have a **ترجمة للعربية** button in the reader.
 Translation runs in a background job on the server, so long chapters do not need
 to hold one browser request open. The completed Arabic is stored under
 `data/translations/`, and the browser also keeps a copy in `localStorage`, so
@@ -118,8 +121,18 @@ NVIDIA twice.
 ```bash
 # .env (server-side only)
 NVIDIA_API_KEY=nvapi-...
-NVIDIA_TRANSLATION_MODEL=nvidia/nemotron-3-ultra-550b-a55b
+NVIDIA_TRANSLATION_MODEL=qwen/qwen4-35b-a3b
+NVIDIA_SMART_MODEL=qwen/qwen4-35b-a3b
 ```
+
+Smart search (`/api/smart-search`) is powered by the same NVIDIA key:
+`NVIDIA_SMART_MODEL` (default `qwen/qwen4-35b-a3b`, benchmarked best of the
+33 models on this key for Arabic/typo/description queries) parses the query
+into intent, likely original titles, extra search queries, person, genres,
+language and years. The server then searches TMDB + the local index with
+every suggested title/variant, verifies them, and ranks verified title
+guesses first (embedding rerank below that). Without a key it falls back to
+the local regex parser.
 
 - Requests go only to `https://integrate.api.nvidia.com/v1/chat/completions`;
   the key is never sent to the browser.
@@ -134,6 +147,27 @@ NVIDIA_TRANSLATION_MODEL=nvidia/nemotron-3-ultra-550b-a55b
   error and the English reader remains untouched.
 - Mount `data/` as a volume in production; otherwise the server-side translation
   cache is lost on redeploy (browsers keep their own saved copies).
+
+### Manga chapter translation (English → Arabic, OCR transcript)
+
+English manga/comic chapters (not the already-Arabic Manga Lek / MangaSwat)
+have a **ترجمة الفصل إلى العربية** button above the pages. The server OCRs
+every page (`tools/manga_ocr.py`, RapidOCR PP-OCRv6 tiny, bubble-block clustering in manga
+reading order), sends the numbered dialogue lines to the same NVIDIA
+translation chain with a manga-specific Arabic prompt, and the reader shows
+the Arabic transcript in a card under each page. Results are cached under
+`data/manga-translations/` (server) and `localStorage` (browser); chapters
+are capped at 80 pages per job (`ABYSS_MANGA_TR_MAX_PAGES` to tune), and a batch that fails on NVIDIA's side
+leaves only its own lines untranslated instead of failing the chapter.
+The server deletes leftover job/progress/preview files after each translation
+and on startup, keeps the newest complete cache for a chapter, and drops
+complete caches older than 30 days or beyond a 1.5 GB cap.
+After translation, `tools/manga_letter.py` finds each speech bubble, erases
+the English ink inside it, and draws shaped Arabic back into the bubble.
+Text on artwork is inpainted with OpenCV. Watermarks and page numbers are
+left alone. The reader swaps in the lettered pages and can toggle the original.
+This machine has no GPU, so LaMa/Koharu-style neural inpainting is not the
+default; leftover English can remain where OCR missed a line.
 
 ## Addon integrations
 
@@ -229,7 +263,7 @@ own provider engine through `tools/anime_bridge.py`:
 
 It tries **Anime Slayer** (720p/480p MP4, Arabic-subbed) then **Stardima**
 (Arabic dub), returning real direct files instead of iframes. The bridge is
-cached for 10 minutes. `anicli` is tried first for every anime title, then VixSrc.
+cached for 10 minutes. `anicli` is the only anime provider.
 
 ## EgyDead (public JSON API)
 
@@ -283,13 +317,12 @@ are cross-origin and stay as a fallback outside parties.
 
 ```
 NVIDIA_API_KEY=nvapi-...     # build.nvidia.com, free ~40 RPM
-NVIDIA_CHAT_MODEL=nvidia/nemotron-3-ultra-550b-a55b
+NVIDIA_CHAT_MODEL=qwen/qwen4-35b-a3b
 NVIDIA_EMBED_MODEL=nvidia/nemotron-3.5-embed-8b
 ```
 
-Tested working with the key in `.env`. **Nemotron 3 Ultra 550B** is the default —
-fastest of the tested models (~3.4 s) and returns valid JSON; fallbacks are
-`nemotron-3.5-lightning-30b-a3b` then `kimi-k3.1-pro` (slower, reasoning-heavy).
+NVIDIA calls use only three models, in this order: `qwen/qwen4-35b-a3b`,
+`nvidia/nemotron-3-ultra-550b-a55b`, then `thinkingmachines/inkling-2-small`.
 
 A chat model turns the query into filters (`keywords`, `type`, `genres`,
 `language`, `yearFrom/To`, `sort`), then TMDB discover + embeddings rerank the
@@ -301,28 +334,6 @@ silently to that parser.
 TMDB_API_KEY=...             # optional; falls back to the public demo key
 TMDB_LANG=ar-SA
 ```
-
-## cenima-cli (optional real resolver)
-
-[cenima-cli](https://github.com/np4abdou1/cenima-cli) is the movies/series/anime
-counterpart to ani-cli-arabic (TopCinema, Arabic subs). Instead of re-implementing
-its scraper, ABYSS runs its real Python code through `tools/cenima_bridge.py`.
-
-```bash
-python -m venv .venv
-.venv/Scripts/pip install "git+https://github.com/np4abdou1/cenima-cli.git"
-# server auto-detects .venv/Scripts/python.exe, or set CENIMA_PYTHON
-```
-
-| Endpoint | Purpose |
-|---|---|
-| `GET /api/cenima/status` | installed? version |
-| `GET /api/cenima/search?q=` | its search, as JSON |
-| `/api/resolve` | appends its streams when direct links < 3 |
-
-The bridge emits JSON (`search`, `resolve`, `status`), so the Node server never
-needs to import Python. If the site is rate-limiting (HTTP 429) the bridge
-returns zero results and the other providers carry the request.
 
 ## Cast & characters
 
@@ -362,7 +373,7 @@ PartyKit / Cloudflare Durable Objects for room state.
 
 **Streams:** EgyDead (egydead.ca API) and EgyBest (egybesttv.net) for films and
 series; ani-cli-arabic for anime. All other scrapers and third-party embed
-mirrors are kept under `providers/_disabled/` and are never called.
+mirrors were removed.
 
 **Metadata:** TMDB, Jikan, TVmaze.
 **Subtitles:** Wyzie Subs, OpenSubtitles.

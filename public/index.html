@@ -8,7 +8,7 @@
   <meta name="page-type" content="software" />
   <meta name="site-kind" content="software" />
   <meta name="color-scheme" content="dark" />
-  <meta name="theme-color" content="#07090b" />
+  <meta name="theme-color" content="#0c0b0a" />
   <meta property="og:title" content="ABYSS — anime, movies and series" />
   <meta property="og:description" content="One home for anime, movies and series, with smart search, cast details and watch parties." />
   <meta property="og:type" content="website" />
@@ -31,14 +31,14 @@
 
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="preconnect" href="https://image.tmdb.org" crossorigin />
-  <link rel="preconnect" href="https://wsrv.nl" crossorigin />
-  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+  <link rel="dns-prefetch" href="https://image.tmdb.org" />
+  <link rel="preconnect" href="https://wsrv.nl" />
+  <link rel="dns-prefetch" href="https://cdn.jsdelivr.net" />
   <link rel="dns-prefetch" href="https://images.metahub.space" />
   <link rel="dns-prefetch" href="https://live.metahub.space" />
-  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600&family=Sora:wght@600;700;800&family=Literata:opsz,wght@7..72,400;7..72,500&family=Noto+Naskh+Arabic:wght@400;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/css/abyss.min.css?v=158" />
-  <link rel="modulepreload" href="/js/app.min.js?v=158" />
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&family=Literata:opsz,wght@7..72,400;7..72,500&family=Noto+Naskh+Arabic:wght@400;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/css/abyss.min.css?v=210" />
+  <link rel="modulepreload" href="/js/app.min.js?v=210" />
 </head>
 <body>
   <a class="skip" href="#app">Skip to content</a>
@@ -52,12 +52,13 @@
 
       <nav class="nav__links" id="navLinks" aria-label="Site navigation">
         <a href="#/" data-nav="home">Home</a>
-        <a href="#/browse/world" data-nav="world">Global</a>
         <a href="#/browse/movie" data-nav="movie">Movies</a>
         <a href="#/browse/series" data-nav="series">Series</a>
+        <a href="#/browse/arabic" data-nav="arabic">Arabic</a>
         <a href="#/browse/anime" data-nav="anime">Anime</a>
         <a href="#/read" data-nav="read">Read</a>
         <a href="#/calendar" data-nav="calendar">Calendar</a>
+        <a href="#/list" data-nav="list">My list</a>
       </nav>
 
       <form class="search" id="searchForm" role="search">
@@ -99,14 +100,16 @@
       <div class="foot__cols">
         <div>
           <h3>Browse</h3>
-          <a href="#/browse/world">Global</a>
-          <a href="#/browse/movie">Arabic movies</a>
-          <a href="#/browse/series">Arabic series</a>
+          <a href="#/browse/movie">Movies</a>
+          <a href="#/browse/series">Series</a>
+          <a href="#/browse/arabic">Arabic</a>
           <a href="#/browse/anime">Anime</a>
           <a href="#/read">Read &amp; discover</a>
         </div>
         <div>
           <h3>More</h3>
+          <a href="#/list">My list</a>
+          <a href="#/surprise">Surprise me</a>
           <a href="#/history">Watch history</a>
           <a href="#/calendar">Calendar</a>
           <a href="#/sources">Sources</a>
@@ -120,6 +123,6 @@
     </div>
   </footer>
 
-    <script type="module" src="/js/app.min.js?v=158"></script>
+    <script type="module" src="/js/app.min.js?v=210"></script>
 </body>
 </html>

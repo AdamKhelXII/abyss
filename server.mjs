@@ -17,7 +17,7 @@ import zlib from "node:zlib";
 import crypto from "node:crypto";
 import os from "node:os";
 import { lookup } from "node:dns/promises";
-import { readFile, mkdir, writeFile, rename, readdir } from "node:fs/promises";
+import { readFile, mkdir, writeFile, rename, readdir, unlink } from "node:fs/promises";
 import { readFileSync, existsSync, openSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { Readable } from "node:stream";
@@ -43,7 +43,9 @@ import {
   sourceHash,
   translationKey,
   validateTranslation,
+  scriptProblem,
 } from "./tools/translation.mjs";
+import { cleanupMangaTranslations } from "./tools/manga_tr_cleanup.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const require = createRequire(import.meta.url);
@@ -113,21 +115,38 @@ const OPENSUBS_KEY = process.env.OPENSUBTITLES_API_KEY || "";
 const OPENSUBS_USER = process.env.OPENSUBTITLES_USER || "";
 const OPENSUBS_PASS = process.env.OPENSUBTITLES_PASS || "";
 
-/* Optional: the real cenima-cli (github.com/np4abdou1/cenima-cli) as a resolver. */
-const CENIMA_PY =
-  process.env.CENIMA_PYTHON ||
+/* Python interpreter used by the reader, anime and Manga Lek helpers. */
+const PYTHON =
+  process.env.ABYSS_PYTHON ||
   [
     path.join(__dirname, ".venv", "Scripts", "python.exe"),
     path.join(__dirname, ".venv", "bin", "python"),
   ].find((p) => existsSync(p)) ||
   (process.platform === "win32" ? "python" : "python3");
-const CENIMA_BRIDGE = path.join(__dirname, "tools", "cenima_bridge.py");
 
 const NV_KEY = process.env.NVIDIA_API_KEY || "";
 const NV_BASE = (process.env.NVIDIA_BASE_URL || "https://integrate.api.nvidia.com/v1").replace(/\/+$/, "");
-const NV_CHAT = process.env.NVIDIA_CHAT_MODEL || "nvidia/nemotron-3-ultra-550b-a55b";
+const NV_ALLOWED_MODELS = [
+  "qwen/qwen4-35b-a3b",
+  "nvidia/nemotron-3-ultra-550b-a55b",
+  "thinkingmachines/inkling-2-small",
+];
+function allowedNvidiaModels(models) {
+  const allowed = new Set(NV_ALLOWED_MODELS);
+  const picked = [...new Set((models || []).map((m) => String(m || "").trim()).filter((m) => allowed.has(m)))];
+  return picked.length ? picked : [...NV_ALLOWED_MODELS];
+}
+const NV_CHAT = allowedNvidiaModels([process.env.NVIDIA_CHAT_MODEL || NV_ALLOWED_MODELS[0]])[0];
+/* Only these three NVIDIA models are used: Qwen first, Nemotron Ultra second,
+   Inkling 2 Small as the backup. */
+const NV_SMART_MODEL = allowedNvidiaModels([process.env.NVIDIA_SMART_MODEL || NV_ALLOWED_MODELS[0]])[0];
+const NV_MODEL_CHAIN = allowedNvidiaModels([
+  NV_SMART_MODEL,
+  ...NV_ALLOWED_MODELS,
+]);
+const NV_SMART_CHAIN = NV_MODEL_CHAIN;
 const NV_EMBED = process.env.NVIDIA_EMBED_MODEL || "nvidia/nv-embedqa-e5-v5";
-const NV_TRANSLATION_MODEL = process.env.NVIDIA_TRANSLATION_MODEL || DEFAULT_TRANSLATION_MODEL;
+const NV_TRANSLATION_MODEL = allowedNvidiaModels([process.env.NVIDIA_TRANSLATION_MODEL || DEFAULT_TRANSLATION_MODEL])[0];
 const TRANSLATION_DIR = path.join(__dirname, "data", "translations");
 const TRANSLATION_CHUNK_CHARS = Number(process.env.ABYSS_TRANSLATION_CHUNK_CHARS || TRANSLATION_MAX_CHARS);
 const TRANSLATION_TARGET = "ar";
@@ -291,15 +310,8 @@ const PROVIDERS = {
 };
 for (const k of Object.keys(PROVIDERS)) PROVIDERS[k] = [...new Set(PROVIDERS[k])];
 
-// Provider prefixes whose own scraper no longer works; resolution falls back to
-// title-based sources (Akwam/EgyDead) with a short budget.
-const DEAD_PROVIDER_PREFIXES = new Set([
-  "myseed", "krmzy", "egybet", "lodynet", "5tv", "aflamstream", "tuniflix", "tuktukcima", "tukcima",
-  "moviesdrive", "bollyflix", "moviesmod", "cee", "mycima", "wecima", "cimaclub", "cimalight", "cimatn",
-  "eseek", "oscartv", "viu", "faselhd", "faselhd2", "fasselhd", "qfilm", "starzplay", "ahwaktv",
-  "vegamovies", "egydeadca", "shahid4u", "topcinema", "tuniflexblog", "elif", "bristege",
-  "anim3rb", "anime4up", "witanime", "animephoenix", "animerco", "animerift", "animewitcher", "dima-toon",
-]);
+// Catalog ids left over from retired scrapers (akwam_, egybet_, …) resolve by
+// title through the two live providers; no dead scraper is ever loaded.
 
 /* Providers that keep failing are benched for a while instead of costing 8 s each time. */
 const providerHealth = new Map();
@@ -1410,16 +1422,16 @@ function scoreItem(it, f) {
   return s;
 }
 
-async function nvChat(messages, { maxTokens = 900, temperature = 0.1 } = {}) {
+async function nvChat(messages, { maxTokens = 900, temperature = 0.1, models = null, timeoutMs = 12000 } = {}) {
   if (!NV_KEY) return null;
-  const models = [...new Set([NV_CHAT, "nvidia/nemotron-3.5-lightning-30b-a3b", "moonshotai/kimi-k3.1-pro"])];
-  for (const model of models) {
+  const chain = allowedNvidiaModels(models || NV_MODEL_CHAIN);
+  for (const model of chain) {
     try {
       const res = await fetch(`${NV_BASE}/chat/completions`, {
         method: "POST",
         headers: { Authorization: `Bearer ${NV_KEY}`, "Content-Type": "application/json" },
         body: JSON.stringify({ model, messages, temperature, max_tokens: maxTokens }),
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) continue;
       const data = await res.json();
@@ -1495,9 +1507,51 @@ function translationError(status) {
   });
 }
 
-async function nvTranslationRequest(messages, { fallbackNoReasoning = false } = {}) {
+/* NVIDIA's hosted models go down on their side ("DEGRADED function cannot be
+   invoked", 404 "Not found for account", 5xx, timeouts). Translation then fell
+   over completely. Try the configured model first, then the fallbacks, and skip
+   a model that just failed this way for 10 minutes. */
+const NV_TRANSLATION_FALLBACKS = allowedNvidiaModels(
+  (process.env.NVIDIA_TRANSLATION_FALLBACKS || "nvidia/nemotron-3-ultra-550b-a55b,thinkingmachines/inkling-2-small")
+    .split(",").map((m) => m.trim()).filter(Boolean),
+);
+const NV_TRANSLATION_CHAIN = allowedNvidiaModels([NV_TRANSLATION_MODEL, ...NV_TRANSLATION_FALLBACKS, ...NV_ALLOWED_MODELS]);
+const nvModelDownUntil = new Map();
+
+function modelUnavailable(error) {
+  return error instanceof TranslationProviderError && error.code === "TRANSLATION_MODEL_DOWN";
+}
+
+async function nvTranslationRequest(messages) {
+  const now = Date.now();
+  const live = NV_TRANSLATION_CHAIN.filter((m) => (nvModelDownUntil.get(m) || 0) <= now);
+  const chain = live.length ? live : NV_TRANSLATION_CHAIN;
+  let lastError = null;
+  for (const model of chain) {
+    try {
+      const result = await nvTranslationModelRequest(model, messages);
+      const problem = scriptProblem(result.content);
+      if (problem) {
+        // Not down, just bad at this text: try the next model, don't bench it.
+        lastError = new TranslationProviderError("The translation came back in the wrong language.", { code: "TRANSLATION_BAD_SCRIPT", retryable: true });
+        console.warn(`[translate] model ${model} returned ${problem} text; trying the next one`);
+        continue;
+      }
+      nvModelDownUntil.delete(model);
+      return { ...result, model };
+    } catch (error) {
+      lastError = error;
+      if (!modelUnavailable(error) && error?.code !== "TRANSLATION_TIMEOUT") throw error;
+      nvModelDownUntil.set(model, Date.now() + 10 * 60 * 1000);
+      console.warn(`[translate] model ${model} unavailable (${error.status || error.code}); trying the next one`);
+    }
+  }
+  throw lastError || new TranslationProviderError("No translation model is available.", { code: "TRANSLATION_PROVIDER", retryable: true });
+}
+
+async function nvTranslationModelRequest(model, messages, { fallbackNoReasoning = false } = {}) {
   const body = buildNvidiaBody({
-    model: NV_TRANSLATION_MODEL,
+    model,
     messages,
     stream: false,
     fallbackNoReasoning,
@@ -1512,7 +1566,7 @@ async function nvTranslationRequest(messages, { fallbackNoReasoning = false } = 
         Accept: "application/json",
       },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(180000),
+      signal: AbortSignal.timeout(model === NV_TRANSLATION_MODEL && NV_TRANSLATION_CHAIN.length > 1 ? 90000 : 180000),
     });
   } catch (error) {
     throw new TranslationProviderError(
@@ -1525,7 +1579,12 @@ async function nvTranslationRequest(messages, { fallbackNoReasoning = false } = 
     // Some NVIDIA deployments expose enable_thinking only through
     // chat_template_kwargs. Use the documented equivalent once.
     if (response.status === 400 && !fallbackNoReasoning && /reasoning_effort|chat_template_kwargs|enable_thinking/i.test(raw)) {
-      return nvTranslationRequest(messages, { fallbackNoReasoning: true });
+      return nvTranslationModelRequest(model, messages, { fallbackNoReasoning: true });
+    }
+    if (/DEGRADED|cannot be invoked|Not found for account|function.*not found/i.test(raw) || response.status === 404 || response.status >= 500) {
+      throw new TranslationProviderError("This translation model is unavailable right now.", {
+        code: "TRANSLATION_MODEL_DOWN", status: response.status, retryable: true,
+      });
     }
     const failure = translationError(response.status);
     failure.retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
@@ -1553,7 +1612,8 @@ async function requestTranslationSegment(messages, meta) {
     const started = Date.now();
     try {
       const value = await nvTranslationRequest(messages);
-      console.log(`[translate] ${meta.novelId}/${meta.chapter} segment ${meta.segment}/${meta.totalSegments} ok attempt=${attempt} ms=${Date.now() - started}`);
+      meta.modelsUsed?.add(value.model);
+      console.log(`[translate] ${meta.novelId}/${meta.chapter} segment ${meta.segment}/${meta.totalSegments} ok model=${value.model} attempt=${attempt} ms=${Date.now() - started}`);
       return value;
     } catch (error) {
       lastError = error;
@@ -1639,13 +1699,27 @@ function publicTranslation(record) {
   };
 }
 
+async function mapPool(items, limit, worker) {
+  const list = [...items];
+  const out = new Array(list.length);
+  let next = 0;
+  async function run() {
+    while (next < list.length) {
+      const index = next;
+      next += 1;
+      out[index] = await worker(list[index], index);
+    }
+  }
+  const n = Math.max(1, Math.min(limit, list.length || 1));
+  await Promise.all(Array.from({ length: list.length ? n : 0 }, run));
+  return out;
+}
+
 async function runTranslationJob(job) {
   const started = Date.now();
   try {
-    let blocks = [];
-    let previousEnglish = "";
-    let previousArabic = "";
-    for (let index = 0; index < job.chunks.length; index += 1) {
+    const parts = new Array(job.chunks.length);
+    const translateAt = async (index, previousEnglish, previousArabic) => {
       const chunk = job.chunks[index];
       const meta = {
         novelId: job.novelId,
@@ -1654,14 +1728,24 @@ async function runTranslationJob(job) {
         chapterTitle: job.chapterTitle,
         segment: index + 1,
         totalSegments: job.chunks.length,
+        modelsUsed: (job.modelsUsed ||= new Set()),
       };
-      const part = await translateBlockChunk(chunk, meta, previousEnglish, previousArabic);
-      blocks.push(...part);
-      previousEnglish = serializeBlocks(chunk).slice(-900);
-      previousArabic = serializeBlocks(part).slice(-900);
-      job.progress = { done: index + 1, total: job.chunks.length };
+      return translateBlockChunk(chunk, meta, previousEnglish, previousArabic);
+    };
+    if (job.chunks.length) {
+      parts[0] = await translateAt(0, "", "");
+      job.progress = { done: 1, total: job.chunks.length };
       job.updatedAt = Date.now();
     }
+    let finished = job.chunks.length ? 1 : 0;
+    await mapPool(job.chunks.slice(1).map((_, i) => i + 1), 2, async (index) => {
+      const previousEnglish = serializeBlocks(job.chunks[index - 1]).slice(-900);
+      parts[index] = await translateAt(index, previousEnglish, "");
+      finished += 1;
+      job.progress = { done: finished, total: job.chunks.length };
+      job.updatedAt = Date.now();
+    });
+    const blocks = parts.flat();
     const text = serializeBlocks(blocks);
     const record = await saveTranslation(TRANSLATION_DIR, job.chapterKey, {
       status: "complete",
@@ -1674,6 +1758,7 @@ async function runTranslationJob(job) {
       targetLang: TRANSLATION_TARGET,
       sourceHash: job.sourceHash,
       model: NV_TRANSLATION_MODEL,
+      translatedWith: [...(job.modelsUsed || [])],
       promptVersion: TRANSLATION_PROMPT_VERSION,
       blocks,
       paragraphs: blocks.filter((block) => block.type !== "scene").map((block) => block.text),
@@ -1736,20 +1821,392 @@ function startTranslationJob({ kind, source, id, chapter, novelTitle, chapterTit
   return job;
 }
 
+/* ---------- manga/comic chapter -> Arabic (OCR transcript + LLM) ----------
+   v1 renders a faithful Arabic transcript under each page instead of
+   redrawing bubbles. Pipeline: page images -> tools/manga_ocr.py (RapidOCR,
+   bubble-ish block clustering, manga reading order) -> numbered lines ->
+   nvTranslationRequest -> aligned Arabic lines. Cached in
+   data/manga-translations. Arabic sources never enter this pipeline. */
+const MANGA_TR_DIR = path.join(__dirname, "data", "manga-translations");
+const MANGA_OCR_SCRIPT = path.join(__dirname, "tools", "manga_ocr.py");
+const MANGA_LETTER_SCRIPT = path.join(__dirname, "tools", "manga_letter.py");
+const MANGA_LETTER_VERSION = "bubble-v4";
+const MANGA_TR_VERSION = "ar-manga-v6";
+const MANGA_OCR_ENGINE = "rapidocr-v6-tiny";
+const MANGA_ARABIC_SOURCES = new Set(["mangalek", "mangaswat"]);
+const MANGA_TR_MAX_PAGES = Math.max(1, Math.min(80, Math.floor(Number(process.env.ABYSS_MANGA_TR_MAX_PAGES || 80) || 80)));
+const mangaTrJobs = new Map();
+const mangaTrRunning = new Map();
+
+/* Keep recent complete chapter caches; delete job leftovers immediately.
+   After each job and on startup: drop orphan page dirs, preview folders,
+   superseded caches for the same chapter, caches older than 30 days, and
+   oldest caches if the folder exceeds 1.5 GB. */
+async function sweepMangaTranslationCache(reason = "sweep") {
+  try {
+    const keepKeys = new Set([...mangaTrRunning.keys()].map((key) => String(key).slice(0, 40)));
+    const keepJobIds = new Set(mangaTrRunning.values());
+    const result = await cleanupMangaTranslations({
+      dir: MANGA_TR_DIR,
+      keepKeys,
+      keepJobIds,
+    });
+    if (result.freed > 0) {
+      console.log(`[manga-tr] cleanup ${reason}: freed ${result.freed} bytes, remaining ${result.remaining}`);
+    }
+    return result;
+  } catch (error) {
+    console.warn(`[manga-tr] cleanup ${reason} failed: ${error?.message || error}`);
+    return null;
+  }
+}
+
+async function clearMangaJobFiles(job) {
+  if (!job) return;
+  await unlink(job.jobFile).catch(() => {});
+  await unlink(job.progressFile).catch(() => {});
+  if (job.progressFile) await unlink(`${job.progressFile}.tmp`).catch(() => {});
+  if (job.jobFile) await unlink(`${job.jobFile}.letter.json`).catch(() => {});
+}
+
+const MANGA_TR_SYSTEM = `أنت مترجم مانغا ومانهوا محترف من الإنجليزية إلى العربية الفصحى الطبيعية.
+
+ستصلك أسطر حوار مرقّمة بالصيغة [[رقم]] النص، وهي مأخوذة بمسح ضوئي (OCR) من صفحات فصل مانغا مرتبة بترتيب القراءة.
+
+التزم بما يلي:
+1. أعد كل سطر مترجماً بنفس رقمه ونفس الصيغة تماماً [[رقم]] الترجمة، سطراً واحداً لكل رقم، وبالترتيب نفسه. لا تدمج الأسطر ولا تحذفها ولا تضف أسطراً جديدة.
+2. حافظ على نبرة المتكلم: الصراخ والهمس والسخرية والتوتر. أصوات التأثير الصوتية (SFX مثل BOOM أو WHAM) ترجمها أو انقلها صوتياً بما يناسب العربية.
+3. أسماء الأشخاص والأماكن والألقاب الوصفية: انقل الأسماء صوتياً إلى العربية بتهجئة ثابتة، وترجم الألقاب الوصفية إذا كان معناها مقصوداً.
+4. النص قد يحتوي أخطاء OCR بسيطة (حروف مدمجة أو مقلوبة)؛ استنتج الكلمة المقصودة من السياق وترجم المعنى الصحيح، ولا تترجم الخطأ نفسه.
+5. اكتب عربية طبيعية سليمة بعلامات الترقيم العربية، وضع الحوار بين «» عند الحاجة. لا تستخدم التشكيل الكامل.
+6. أعد الأسطر المرقّمة المترجمة فقط: بلا مقدمة ولا شرح ولا أسطر فارغة إضافية.
+7. اكتب كل سطر بالعربية فقط. ممنوع ترك كلمات إنجليزية داخل الترجمة مثل Place أو playboy أو countless أو commanded. ترجم المعنى أو انقل الاسم صوتياً إلى حروف عربية.
+8. لا تنسخ الجملة الإنجليزية كما هي. إذا كان السطر اسماً أو لقباً فانقله صوتياً إلى العربية.`;
+
+function mangaArabicHasLatin(text) {
+  return /[A-Za-z]{2,}/.test(String(text || ""));
+}
+
+function mangaLineNeedsFix(line) {
+  const en = String(line?.en || "").trim();
+  const ar = String(line?.ar || "").trim();
+  if (!en) return false;
+  if (!ar) return true;
+  return mangaArabicHasLatin(ar);
+}
+
+function mangaBatchMisaligned(batch, parsed, offset) {
+  return batch.some((item, i) => {
+    const ar = String(parsed.get(offset + i + 1) || "");
+    if (!ar) return true;
+    const letters = (String(item.en || "").match(/[A-Za-z]/g) || []).length;
+    return letters > 0 && letters <= 14 && ar.replace(/\s+/g, "").length > 40;
+  });
+}
+
+function parseNumberedArabic(text) {
+  const map = new Map();
+  const western = String(text || "").replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d));
+  for (const line of western.split(/\r?\n/)) {
+    const match = line.match(/^\s*\[{1,2}\s*(\d+)\s*\]{1,2}\s*[:：.)\-]?\s*(.+)$/);
+    if (match) map.set(Number(match[1]), match[2].trim());
+  }
+  return map;
+}
+
+function runMangaOcr(job) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(PYTHON, [MANGA_OCR_SCRIPT, job.jobFile, job.progressFile], {
+      cwd: __dirname, windowsHide: true,
+      env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" },
+    });
+    let out = "";
+    let errTail = "";
+    const killer = setTimeout(() => { try { child.kill(); } catch {} }, 25 * 60 * 1000);
+    const poller = setInterval(async () => {
+      try {
+        const p = JSON.parse(await readFile(job.progressFile, "utf8"));
+        job.progress = { phase: "ocr", done: Number(p.done) || 0, total: Number(p.total) || job.progress.total };
+        job.updatedAt = Date.now();
+      } catch {}
+    }, 1500);
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { errTail = (errTail + d).slice(-1500); });
+    child.on("error", (error) => { clearTimeout(killer); clearInterval(poller); reject(error); });
+    child.on("close", (code) => {
+      clearTimeout(killer);
+      clearInterval(poller);
+      try {
+        const start = out.lastIndexOf("\n{");
+        const value = JSON.parse(out.slice(start >= 0 ? start + 1 : 0));
+        if (code !== 0 || !value?.ok) throw new Error((errTail || value?.error || `ocr exit ${code}`).slice(0, 400));
+        resolve(value);
+      } catch (error) {
+        reject(new Error(`OCR failed: ${error.message}`.slice(0, 400)));
+      }
+    });
+  });
+}
+
+function isMangaJunkLine(text) {
+  const value = String(text || "").trim();
+  if (!value) return true;
+  const letters = (value.match(/[A-Za-z]/g) || []).length;
+  if (letters < 3) return true; // ISBNs, page numbers, stray glyphs
+  // A long dialogue block can mention a scanlator URL. Drop only short watermark lines.
+  const compact = value.replace(/\s+/g, "");
+  if (letters < 28 && (/mangareader|manga\s*reader|qiscans|qiscan/i.test(value) || /\.(?:net|com|io|gg|org)\b/i.test(compact))) return true;
+  const symbols = (value.match(/[^A-Za-z0-9\s]/g) || []).length;
+  if (symbols / value.length > 0.6) return true;
+  return false;
+}
+
+async function mangaTranslateRequest(messages) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      return await nvTranslationRequest(messages);
+    } catch (error) {
+      lastError = error;
+      const retryable = error instanceof TranslationProviderError && error.retryable;
+      if (!retryable || attempt === 3) break;
+      await sleep(error.retryAfterMs || Math.min(12000, 800 * (2 ** (attempt - 1))));
+    }
+  }
+  throw lastError || new TranslationProviderError("Translation failed.", { code: "TRANSLATION_PROVIDER" });
+}
+
+async function translateMangaLineBatch(batch, offset, job, { strict = false } = {}) {
+  const numbered = batch.map((item, i) => `[[${offset + i + 1}]] ${item.en}`).join("\n");
+  const titleBit = job.title ? ` من «${job.title}»` : "";
+  const messages = [
+    { role: "system", content: MANGA_TR_SYSTEM },
+    {
+      role: "user",
+      content: strict
+        ? `أعد ترجمة هذه الأسطر إلى العربية فقط. لا تُبقِ أي كلمة إنجليزية داخل السطر:\n\n${numbered}`
+        : `ترجم أسطر المانغا التالية${titleBit} (${job.chapterTitle || "الفصل"}):\n\n${numbered}`,
+    },
+  ];
+  let parsed = new Map();
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const result = await mangaTranslateRequest(messages);
+      parsed = parseNumberedArabic(result.content);
+      if (!mangaBatchMisaligned(batch, parsed, offset)) break;
+      messages.push({ role: "user", content: "تنبيه: أعد كل الأسطر كاملة بنفس الأرقام والصيغة [[رقم]] الترجمة، سطراً لكل رقم دون حذف أي سطر، وبالعربية فقط بلا كلمات إنجليزية." });
+    }
+  } catch (error) {
+    console.warn(`[manga-tr] batch at line ${offset + 1} failed (${error?.code || "unknown"}); continuing untranslated`);
+  }
+  if (mangaBatchMisaligned(batch, parsed, offset)) parsed = new Map();
+  const missing = batch.map((item, i) => offset + i + 1).filter((n) => !parsed.get(n) || mangaArabicHasLatin(parsed.get(n)));
+  if (missing.length) {
+    const chunks = [];
+    const step = missing.length > 12 ? 1 : 12;
+    for (let i = 0; i < missing.length; i += step) chunks.push(missing.slice(i, i + step));
+    for (const chunk of chunks) {
+      try {
+        const retry = await mangaTranslateRequest([
+          { role: "system", content: MANGA_TR_SYSTEM },
+          { role: "user", content: `ترجم الأسطر التالية إلى العربية فقط، بنفس أرقامها وصيغة [[رقم]] الترجمة، بلا أي كلمة إنجليزية:\n\n${chunk.map((n) => `[[${n}]] ${batch[n - offset - 1].en}`).join("\n")}` },
+        ]);
+        for (const [n, value] of parseNumberedArabic(retry.content)) {
+          if (!chunk.includes(n) || !value) continue;
+          const prev = parsed.get(n) || "";
+          if (!prev || mangaArabicHasLatin(prev) || !mangaArabicHasLatin(value)) parsed.set(n, value);
+        }
+      } catch {}
+    }
+  }
+  return parsed;
+}
+
+async function fillMangaTranslations(flat, job) {
+  if (!flat.length) return;
+  const batches = [];
+  let current = [];
+  let chars = 0;
+  for (const item of flat) {
+    current.push(item);
+    chars += item.en.length;
+    if (chars >= 4500 || current.length >= 45) { batches.push(current); current = []; chars = 0; }
+  }
+  if (current.length) batches.push(current);
+  let offset = 0;
+  const prepared = batches.map((batch) => {
+    const start = offset;
+    offset += batch.length;
+    return { batch, start };
+  });
+  let done = 0;
+  await mapPool(prepared, 3, async ({ batch, start }) => {
+    const parsed = await translateMangaLineBatch(batch, start, job);
+    batch.forEach((item, i) => { item.ar = parsed.get(start + i + 1) || item.ar || ""; });
+    done += batch.length;
+    job.progress = { phase: "translate", done, total: flat.length };
+    job.updatedAt = Date.now();
+  });
+  const leftover = flat.filter((item) => mangaLineNeedsFix(item));
+  if (leftover.length) {
+    const repairs = [];
+    for (let i = 0; i < leftover.length; i += 12) repairs.push(leftover.slice(i, i + 12));
+    await mapPool(repairs, 2, async (batch) => {
+      const parsed = await translateMangaLineBatch(batch, 0, job, { strict: true });
+      batch.forEach((item, n) => {
+        const next = parsed.get(n + 1) || "";
+        if (next && (!item.ar || mangaArabicHasLatin(item.ar) || !mangaArabicHasLatin(next))) item.ar = next;
+      });
+      job.progress = { phase: "translate", done: Math.min(flat.length, done), total: flat.length };
+      job.updatedAt = Date.now();
+    });
+  }
+}
+
+async function translateMangaPages(ocrPages, job) {
+  const flat = [];
+  for (const page of ocrPages || []) {
+    for (const block of page.blocks || []) {
+      const en = String(block.text || "").trim();
+      if (isMangaJunkLine(en)) continue;
+      flat.push({ page: page.page, en, ar: "", box: { x: block.x, y: block.y, w: block.w, h: block.h } });
+    }
+  }
+  if (!flat.length) return (ocrPages || []).map((p) => ({ page: p.page, lines: [] }));
+  await fillMangaTranslations(flat, job);
+  if (!flat.some((item) => item.ar)) {
+    throw new TranslationProviderError("The translation service is unavailable right now. Try again in a few minutes.", { code: "TRANSLATION_PROVIDER", retryable: true });
+  }
+  return (ocrPages || []).map((p) => ({
+    page: p.page,
+    lines: flat.filter((f) => f.page === p.page).map((f) => ({ en: f.en, ar: f.ar, box: f.box })),
+  }));
+}
+
+async function repairMangaPages(pages, job) {
+  const flat = [];
+  for (const page of pages || []) {
+    for (const line of page.lines || []) {
+      if (mangaLineNeedsFix(line)) flat.push(line);
+    }
+  }
+  if (flat.length) await fillMangaTranslations(flat, job);
+  return pages;
+}
+
+function letterMangaPages(job, pages) {
+  return new Promise((resolve) => {
+    if (!PYTHON || !existsSync(MANGA_LETTER_SCRIPT)) return resolve(false);
+    let jobPages = [];
+    try { jobPages = JSON.parse(readFileSync(job.jobFile, "utf8")).pages || []; } catch {}
+    const byPage = new Map((pages || []).map((p) => [p.page, p.lines || []]));
+    const payload = {
+      outDir: path.join(MANGA_TR_DIR, job.key.slice(0, 40)),
+      pages: jobPages.map((p) => ({ page: p.page, url: p.url, lines: byPage.get(p.page) || [] })),
+    };
+    const letterJob = `${job.jobFile}.letter.json`;
+    writeFile(letterJob, JSON.stringify(payload), "utf8").then(() => {
+      const child = spawn(PYTHON, [MANGA_LETTER_SCRIPT, letterJob], {
+        cwd: __dirname, windowsHide: true,
+        env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+      });
+      let out = "";
+      const killer = setTimeout(() => { try { child.kill(); } catch {} }, 10 * 60 * 1000);
+      child.stdout.on("data", (d) => { out += d; });
+      child.on("error", () => { clearTimeout(killer); resolve(false); });
+      child.on("close", () => {
+        clearTimeout(killer);
+        unlink(letterJob).catch(() => {});
+        try {
+          const start = out.indexOf("{");
+          const value = JSON.parse(out.slice(start));
+          const ok = Boolean(value?.ok && (value.pages || []).length);
+          if (ok) job.progress = { phase: "letter", done: value.pages.length, total: pages.length };
+          resolve(ok);
+        } catch { resolve(false); }
+      });
+    }).catch(() => resolve(false));
+  });
+}
+
+async function runMangaTrJob(job) {
+  const started = Date.now();
+  try {
+    job.phase = "ocr";
+    const ocrCache = path.join(MANGA_TR_DIR, `${job.key.slice(0, 40)}.ocr.json`);
+    let ocr = null;
+    try {
+      const savedOcr = JSON.parse(await readFile(ocrCache, "utf8"));
+      const expected = JSON.parse(await readFile(job.jobFile, "utf8")).pages?.length || 0;
+      if (savedOcr?.ok && savedOcr.engine === MANGA_OCR_ENGINE && Array.isArray(savedOcr.pages) && savedOcr.pages.length === expected) ocr = savedOcr;
+    } catch {}
+    if (ocr) {
+      job.progress = { phase: "ocr", done: ocr.pages.length, total: ocr.pages.length };
+    } else {
+      ocr = await runMangaOcr(job);
+      await mkdir(MANGA_TR_DIR, { recursive: true });
+      await writeFile(ocrCache, JSON.stringify(ocr), "utf8");
+    }
+    job.progress = { phase: "translate", done: 0, total: (ocr.pages || []).reduce((n, p) => n + (p.blocks || []).length, 0) };
+    const pages = await translateMangaPages(ocr.pages, job);
+    job.progress = { phase: "letter", done: 0, total: pages.length };
+    const lettered = await letterMangaPages(job, pages);
+    const record = {
+      status: "complete", kind: job.kind, source: job.source, id: job.idValue, chapter: job.chapter,
+      title: job.title, chapterTitle: job.chapterTitle, targetLang: "ar",
+      pages, ocrPages: ocr.pages.length, truncated: job.truncated,
+      letterVersion: lettered ? MANGA_LETTER_VERSION : "",
+      letterKey: lettered ? job.key.slice(0, 40) : "",
+      trVersion: MANGA_TR_VERSION, ocrEngine: MANGA_OCR_ENGINE,
+      model: NV_TRANSLATION_MODEL, createdAt: Date.now(),
+    };
+    await mkdir(MANGA_TR_DIR, { recursive: true });
+    await writeFile(job.cacheFile, JSON.stringify(record), "utf8");
+    job.result = record;
+    job.status = "complete";
+    console.log(`[manga-tr] ${job.source}/${job.idValue}/${job.chapter} complete pages=${pages.length} ms=${Date.now() - started}`);
+  } catch (error) {
+    job.status = "error";
+    job.error = { code: error?.code || "MANGA_TRANSLATION_FAILED", message: String(error?.message || "The manga translation failed.").slice(0, 300) };
+    console.warn(`[manga-tr] ${job.source}/${job.idValue}/${job.chapter} error ${job.error.code} ms=${Date.now() - started}`);
+  } finally {
+    job.updatedAt = Date.now();
+    mangaTrRunning.delete(job.key);
+    await clearMangaJobFiles(job);
+    await sweepMangaTranslationCache(job.status === "complete" ? "complete" : "failed");
+    setTimeout(() => mangaTrJobs.delete(job.id), 30 * 60 * 1000).unref?.();
+  }
+}
+
+const SMART_PARSE_SYSTEM = `You are the query brain of a movie/TV search engine (TMDB + Arabic/English catalog).
+Convert the user's query (any language, typos, transliteration, or a vague plot description) into ONE minified JSON object. No markdown, no commentary.
+
+Keys:
+- "intent": "title" (looking for a specific work), "person" (actor/director), "description" (plot/vibe description), or "filters" (genre/year/language browsing)
+- "titles": up to 4 likely ORIGINAL titles (English first) the user probably means. Correct typos and transliterations (ون بيس -> One Piece, افاتار -> Avatar). For plot descriptions, list famous works that match the plot. Empty array only if no specific work is plausible.
+- "searchQueries": 2-5 short strings to run against TMDB/index search: include the corrected English title, the user's original phrasing, and key variants. No duplicates.
+- "keywords": 0-5 content words from the query (plot/themes), user's language or English.
+- "type": "movie"|"series"|"anime"|"any"
+- "genres": subset of action, drama, comedy, horror, sci-fi, romance, crime, thriller, animation, anime, documentary, family, mystery, adventure
+- "language": ISO 639-1 of the WORKS wanted (e.g. "ko" for Korean dramas) or null
+- "yearFrom","yearTo": numbers or null (a single year means that year for both; "after 2020" -> yearFrom 2020)
+- "person": actor/director name in English or null
+- "sort": "relevance"|"newest"|"rating" ("best/top" -> rating, "latest/new" -> newest)
+
+Rules: never output fields not listed. If unsure about titles, still give best guesses in "titles" — the search layer verifies them. Keep keywords free of genre/type/language words already captured elsewhere.`;
+
 async function nvidiaParse(q) {
-  const sys = [
-    "You convert a film/TV search query into JSON filters.",
-    "Return ONLY minified JSON, no markdown, with keys:",
-    'keywords (string[], 0-5 Arabic or English content words), type ("movie"|"series"|"anime"|"any"),',
-    'genres (string[], from: action, drama, comedy, horror, sci-fi, romance, crime, thriller, animation, anime, documentary, family, mystery, adventure),',
-    'language (ISO 639-1 code like "en","ko","tr","hi","ja" or null),',
-    "yearFrom (number|null), yearTo (number|null), sort (\"newest\"|\"rating\"|\"relevance\").",
-    "Never invent titles. If unsure, use empty arrays and null.",
-  ].join(" ");
-  const out = await nvChat([
-    { role: "system", content: sys },
+  const messages = [
+    { role: "system", content: SMART_PARSE_SYSTEM },
     { role: "user", content: q },
-  ]);
+  ];
+  let out = await nvChat(messages, { models: NV_SMART_CHAIN, timeoutMs: 8000, maxTokens: 700 });
+  if (!out) {
+    // NVIDIA rate-limits/timeouts come in bursts; one short retry with the
+    // proven model rescues most parses that would fall back to local mode.
+    await sleep(1500);
+    out = await nvChat(messages, { models: [NV_SMART_MODEL], timeoutMs: 8000, maxTokens: 700 });
+  }
   if (!out) return null;
   try {
     const clean = out.replace(/```json|```/g, "").trim();
@@ -1769,17 +2226,31 @@ async function smartSearch(q) {
   // These two do not depend on the parsed filters — run them while the model thinks.
   const directSearch = tmdbSearch(raw, 1).catch(() => []);
   const qn = norm(raw);
+  const qTokens = indexTokens(qn);
   const indexedLocal = searchIndex.length
-    ? searchIndex.filter((it) => matchesIndex(it, qn, indexTokens(qn)))
+    ? searchIndex.filter((it) => matchesIndex(it, qn, qTokens))
     : null;
-  const localSearch = indexedLocal && indexedLocal.length
-    ? Promise.resolve(indexedLocal.slice(0, 300))
+  // Title hits before description-only matches (same rule as /api/search):
+  // without it, local fallback mode returns hundreds of broad text matches.
+  const rankedLocal = indexedLocal && indexedLocal.length
+    ? [...indexedLocal].sort((a, b) => {
+        const titleHit = (it) => {
+          const t = norm(`${it.name || ""} ${it.original || ""}`);
+          return t.includes(qn) || (qTokens.length > 0 && tokensMatchText(t, qTokens)) ? 1 : 0;
+        };
+        return titleHit(b) - titleHit(a);
+      })
+    : null;
+  const localSearch = rankedLocal && rankedLocal.length
+    ? Promise.resolve(rankedLocal.slice(0, 300))
     : searchRows(raw, { perRowPages: 1, maxRows: 12, timeoutMs: 3000 }).catch(() => []);
 
   if (NV_KEY) {
+    // The UI paints quick local results first, then this replaces them, so
+    // the smart parse may take longer than the old 4.5s race allowed.
     parsed = await Promise.race([
       nvidiaParse(raw),
-      new Promise((resolve) => setTimeout(() => resolve(null), 4500)),
+      new Promise((resolve) => setTimeout(() => resolve(null), 15000)),
     ]);
     if (parsed) engine = "nvidia";
   }
@@ -1793,11 +2264,37 @@ async function smartSearch(q) {
   parsed.yearTo = Number.isFinite(parsed.yearTo) ? parsed.yearTo : null;
   parsed.language = typeof parsed.language === "string" ? parsed.language.toLowerCase().slice(0, 2) : null;
   if (!/^[a-z]{2}$/.test(parsed.language || "")) parsed.language = null;
+  parsed.intent = ["title", "person", "description", "filters"].includes(parsed.intent) ? parsed.intent : "title";
+  parsed.titles = [...new Set((parsed.titles || []).map((t) => String(t).trim()).filter(Boolean))].slice(0, 4);
+  parsed.searchQueries = [...new Set((parsed.searchQueries || []).map((t) => String(t).trim()).filter(Boolean))].slice(0, 5);
+  parsed.person = typeof parsed.person === "string" && parsed.person.trim() ? parsed.person.trim().slice(0, 80) : null;
 
   const initialParsed = JSON.parse(JSON.stringify(parsed));
 
+  // The model's corrected titles / query variants are extra searches, not
+  // decoration: an Arabic plot description or transliterated name only
+  // becomes findable when TMDB/the index are asked the English title too.
+  const expandQueries = [...new Set([raw, ...parsed.titles, ...parsed.searchQueries])]
+    .filter((v) => v && norm(v) !== norm(raw) || v === raw)
+    .slice(0, 6);
+  const suggestedNorm = parsed.titles.map((t) => norm(t)).filter(Boolean);
+  const isSuggestedTitle = (it) => {
+    if (!suggestedNorm.length) return false;
+    const names = [norm(it.name || ""), norm(it.original || "")].filter(Boolean);
+    return names.some((n) => suggestedNorm.some((s) => n === s || n.startsWith(`${s} `) || s.startsWith(`${n} `)));
+  };
+  const expandSearch = Promise.all(
+    expandQueries.slice(1).flatMap((v) => [
+      tmdbSearch(v, 1).catch(() => []),
+      Promise.resolve(searchIndex.length ? searchIndex.filter((it) => matchesIndex(it, norm(v), indexTokens(norm(v)))).slice(0, 60) : []),
+    ]),
+  ).then((lists) => lists.flat()).catch(() => []);
+  const personSearch = parsed.person
+    ? tmdbPersonSearch(parsed.person).then((people) => (people.length ? tmdbPersonCredits(people[0].id).catch(() => []) : [])).catch(() => [])
+    : Promise.resolve([]);
+
   const descriptive = (parsed.genres || []).length || parsed.language || parsed.yearFrom || parsed.yearTo;
-  const [discovered, searched, local] = await Promise.all([
+  const [discovered, searched, local, expanded, personCredits] = await Promise.all([
     descriptive
       ? tmdbFiltered({
           type: parsed.type,
@@ -1810,8 +2307,10 @@ async function smartSearch(q) {
       : Promise.resolve([]),
     directSearch,
     localSearch,
+    expandSearch,
+    personSearch,
   ]);
-  const pool = [...discovered, ...searched, ...local];
+  const pool = [...discovered, ...searched, ...local, ...expanded, ...personCredits];
   const seen = new Set();
   const candidates = pool.filter((it) => (seen.has(it.id) ? false : seen.add(it.id)));
 
@@ -1834,13 +2333,25 @@ async function smartSearch(q) {
       break;
     }
   }
+  // A verified suggested title must survive keyword filtering: the model
+  // may describe the plot with words TMDB never uses.
+  if (suggestedNorm.length) {
+    const inFiltered = new Set(filtered.map((it) => it.id));
+    const titleHits = candidates.filter((it) => !inFiltered.has(it.id) && isSuggestedTitle(it)).slice(0, 10);
+    if (titleHits.length) filtered = [...titleHits, ...filtered];
+  }
 
   filtered.sort((a, b) => {
     const wanted = norm(raw);
     const ae = norm(a.name) === wanted ? 1 : 0;
     const be = norm(b.name) === wanted ? 1 : 0;
     if (ae !== be) return be - ae;
-    if (descriptive) {
+    // The model's corrected title, actually found, beats keyword scoring —
+    // otherwise 500+ index rows bury it before the top-40 cut.
+    const as = isSuggestedTitle(a) ? 1 : 0;
+    const bs = isSuggestedTitle(b) ? 1 : 0;
+    if (as !== bs) return bs - as;
+    if (descriptive || suggestedNorm.length) {
       const at = a.tmdb ? 1 : 0;
       const bt = b.tmdb ? 1 : 0;
       if (at !== bt) return bt - at;
@@ -1878,15 +2389,34 @@ async function smartSearch(q) {
     }
   }
 
+  // Suggested-title hits (the model's corrected title actually found in the
+  // catalog) outrank everything else, including the embedding rerank.
+  if (suggestedNorm.length) {
+    const hits = top.filter(isSuggestedTitle);
+    if (hits.length) {
+      // Model's first guess is its best guess; popularity breaks ties.
+      const guessRank = (it) => {
+        const names = [norm(it.name || ""), norm(it.original || "")];
+        const idx = suggestedNorm.findIndex((s) => names.some((n) => n === s || n.startsWith(`${s} `) || s.startsWith(`${n} `)));
+        return idx < 0 ? 99 : idx;
+      };
+      hits.sort((a, b) => guessRank(a) - guessRank(b) || (Number(b.popularity) || 0) - (Number(a.popularity) || 0));
+      top = [...hits, ...top.filter((it) => !hits.includes(it))];
+    }
+  }
+
   remember(top);
-  const people = await tmdbPersonSearch(raw).catch(() => []);
+  let people = await tmdbPersonSearch(raw).catch(() => []);
+  if (!people.length && parsed.person && norm(parsed.person) !== norm(raw)) {
+    people = await tmdbPersonSearch(parsed.person).catch(() => []);
+  }
   return {
     engine,
     parsed,
     initial: initialParsed,
     relaxed,
     people,
-    counts: { discovered: discovered.length, searched: searched.length, local: local.length },
+    counts: { discovered: discovered.length, searched: searched.length, local: local.length, expanded: expanded.length, person: personCredits.length },
     items: top.map(publicItem),
   };
 }
@@ -2101,52 +2631,7 @@ function cleanStream(s, providerId) {
   };
 }
 
-/* ---------------- cenima-cli bridge ---------------- */
-
 const cleanArg = (a) => String(a ?? "").replace(/\0/g, "").slice(0, 500);
-
-function runCenima(args, timeout = 45000) {
-  if (!CENIMA_PY || !existsSync(CENIMA_BRIDGE)) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    let out = "";
-    let done = false;
-    const child = spawn(CENIMA_PY, [CENIMA_BRIDGE, ...args.map(cleanArg)], {
-      cwd: __dirname,
-      windowsHide: true,
-    });
-    const finish = (value) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve(value);
-    };
-    const timer = setTimeout(() => {
-      try { child.kill(); } catch {}
-      finish(null);
-    }, timeout);
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", () => {});
-    child.on("error", () => finish(null));
-    child.on("close", () => {
-      try {
-        const start = out.indexOf("{");
-        finish(start >= 0 ? JSON.parse(out.slice(start)) : null);
-      } catch {
-        finish(null);
-      }
-    });
-  });
-}
-
-let cenimaChecked = null;
-async function cenimaAvailable() {
-  if (!CENIMA_PY) return false;
-  if (cenimaChecked === null) {
-    const status = await runCenima(["status"], 20000);
-    cenimaChecked = !!status?.ok;
-  }
-  return cenimaChecked;
-}
 
 /* ---------------- reader bridge (novels, manga, classics) ---------------- */
 const READER_BRIDGE = path.join(__dirname, "tools", "reader_bridge.py");
@@ -2200,7 +2685,7 @@ async function runReaderHttp(args, timeout) {
 }
 
 function runReader(args, timeout = 90000) {
-  if (!CENIMA_PY || !existsSync(READER_BRIDGE)) return Promise.resolve(null);
+  if (!PYTHON || !existsSync(READER_BRIDGE)) return Promise.resolve(null);
   return withReaderSlot(async () => {
     if (process.env.ABYSS_READER_SERVER !== "0") {
       try {
@@ -2212,10 +2697,10 @@ function runReader(args, timeout = 90000) {
 }
 
 function startReaderServer() {
-  if (process.env.ABYSS_READER_SERVER === "0" || !CENIMA_PY || !existsSync(READER_SERVER)) return;
+  if (process.env.ABYSS_READER_SERVER === "0" || !PYTHON || !existsSync(READER_SERVER)) return;
   try {
     const log = openSync(path.join(__dirname, "data", "reader-server.log"), "a");
-    readerServerProc = spawn(CENIMA_PY, [READER_SERVER], {
+    readerServerProc = spawn(PYTHON, [READER_SERVER], {
       cwd: __dirname,
       env: { ...process.env, PYTHONIOENCODING: "utf-8" },
       stdio: ["ignore", log, log],
@@ -2233,7 +2718,7 @@ function runReaderProcess(args, timeout) {
   return new Promise((resolve) => {
     let out = "";
     let done = false;
-    const child = spawn(CENIMA_PY, [READER_BRIDGE, ...args.map(cleanArg)], { cwd: __dirname, windowsHide: true });
+    const child = spawn(PYTHON, [READER_BRIDGE, ...args.map(cleanArg)], { cwd: __dirname, windowsHide: true });
     const finish = (value) => {
       if (done) return;
       done = true;
@@ -2261,7 +2746,8 @@ async function cachedReader(key, args, timeout = 90000) {
   const hit = readerCache.get(key);
   if (hit && Date.now() - hit.at < READER_TTL) return hit.value;
   const value = await runReader(args, timeout);
-  if (value && !value.error) {
+  const incompleteLek = Array.isArray(args) && args.includes("mangalek") && (value?.partial || (value?.chapters || []).some((chapter) => chapter?.external));
+  if (value && !value.error && !incompleteLek) {
     readerCache.set(key, { at: Date.now(), value });
     if (readerCache.size > 300) readerCache.delete(readerCache.keys().next().value);
   }
@@ -2269,15 +2755,15 @@ async function cachedReader(key, args, timeout = 90000) {
 }
 
 const READER_SOURCES = {
-  novel: new Set(["novelphoenix"]),
-  manga: new Set(["mangakakalot", "mangaswat", "mangadex", "mangalek", "weebcentral"]),
+  novel: new Set(["novelphoenix", "freewebnovel", "novelfull", "readnovelfull", "novgo"]),
+  manga: new Set(["mangakakalot", "mangaswat", "mangadex", "mangalek", "weebcentral", "mangakatana", "manganato"]),
   comic: new Set(["mangadex", "xoxocomics"]),
   classic: new Set(["gutenberg", "shamela"]),
 };
 
 // Only English prose sources are sent to the translator. Manga/comic pages,
 // Arabic sources and reader-only HTML never go through this endpoint.
-const TRANSLATABLE_SOURCES = new Set(["novelphoenix"]);
+const TRANSLATABLE_SOURCES = new Set(["novelphoenix", "freewebnovel", "novelfull", "readnovelfull", "novgo"]);
 
 // The Read hub's seven shelves are the coldest common reader path. Warm them
 // once after boot (three Python processes at a time via withReaderSlot).
@@ -2287,12 +2773,16 @@ const READ_SHELF_WARM = [
   ["search", "--kind", "manga", "--source", "mangaswat", "--lang", "ar", "--page", "1", "--q", "solo"],
   ["search", "--kind", "comic", "--source", "xoxocomics", "--lang", "en", "--page", "1", "--q", "batman"],
   ["search", "--kind", "novel", "--source", "novelphoenix", "--lang", "en", "--page", "1", "--q", "shadow"],
+  ["search", "--kind", "novel", "--source", "novelfull", "--lang", "en", "--page", "1", "--q", "shadow"],
+  ["search", "--kind", "novel", "--source", "readnovelfull", "--lang", "en", "--page", "1", "--q", "shadow"],
+  ["search", "--kind", "novel", "--source", "freewebnovel", "--lang", "en", "--page", "1", "--q", "shadow"],
+  ["search", "--kind", "novel", "--source", "novgo", "--lang", "en", "--page", "1", "--q", "shadow"],
   ["search", "--kind", "classic", "--source", "gutenberg", "--lang", "en", "--page", "1", "--q", "christmas carol"],
   ["search", "--kind", "classic", "--source", "shamela", "--lang", "ar", "--page", "1", "--q", "كليلة"],
 ];
 
 async function warmReadShelves() {
-  if (process.env.ABYSS_WARM_READ === "0" || !CENIMA_PY) return;
+  if (process.env.ABYSS_WARM_READ === "0" || !PYTHON) return;
   await Promise.allSettled(READ_SHELF_WARM.map((args) => cachedReader(args.join("\u0001"), args, 90000)));
   console.log("[read] warmed shelves");
 }
@@ -2314,61 +2804,15 @@ async function titleFromTMDB(id, type, lang = TMDB_LANG) {
   return "";
 }
 
-function bestCenimaMatch(results, title) {
-  const target = norm(title);
-  let best = null;
-  let bestScore = -1;
-  for (const r of results || []) {
-    const t = norm(r.title);
-    if (!t) continue;
-    let score = 0;
-    if (t === target) score = 100;
-    else if (t.startsWith(target)) score = 80;
-    else if (target && t.includes(target)) score = 60;
-    else score = target.split(" ").filter((w) => t.includes(w)).length * 8;
-    if (score > bestScore) { bestScore = score; best = r; }
-  }
-  return bestScore > 0 ? best : results?.[0] || null;
-}
-
-async function cenimaStreams({ id, type, season, episode }) {
-  if (!(await cenimaAvailable())) return [];
-  const title = await titleFromTMDB(id, type);
-  if (!title) return [];
-
-  const search = await runCenima(["search", "--query", title]);
-  if (!search?.ok || !Array.isArray(search.results) || !search.results.length) return [];
-
-  const match = bestCenimaMatch(search.results, title);
-  if (!match?.url) return [];
-
-  const args = ["resolve", "--url", match.url];
-  if (season != null) args.push("--season", String(season));
-  if (episode != null) args.push("--episode", String(episode));
-
-  const res = await runCenima(args);
-  if (!res?.ok) return [];
-
-  return (res.streams || []).map((x) => ({
-    url: String(x.url),
-    quality: "HD",
-    type: /\.m3u8(\?|$)/i.test(x.url) ? "hls" : "mp4",
-    provider: "cenima",
-    headers: { Referer: x.referer || match.url, "User-Agent": UA },
-    subtitles: [],
-    title: x.server || "Cenima",
-  }));
-}
-
 const ANIME_BRIDGE = path.join(__dirname, "tools", "anime_bridge.py");
 const animeCache = new Map();
 
 function runAnime(args, timeout = 30000) {
-  if (!CENIMA_PY || !existsSync(ANIME_BRIDGE)) return Promise.resolve(null);
+  if (!PYTHON || !existsSync(ANIME_BRIDGE)) return Promise.resolve(null);
   return new Promise((resolve) => {
     let out = "";
     let done = false;
-    const child = spawn(CENIMA_PY, [ANIME_BRIDGE, ...args.map(cleanArg)], { cwd: __dirname, windowsHide: true });
+    const child = spawn(PYTHON, [ANIME_BRIDGE, ...args.map(cleanArg)], { cwd: __dirname, windowsHide: true });
     const finish = (value) => {
       if (done) return;
       done = true;
@@ -2395,7 +2839,7 @@ function runAnime(args, timeout = 30000) {
 
 async function animeStreams({ title, episode = 1, movie = false }) {
   const cleanTitle = String(title || "").trim();
-  if (!CENIMA_PY || !cleanTitle) return [];
+  if (!PYTHON || !cleanTitle) return [];
 
   const key = `${cleanTitle.toLowerCase()}|${episode}|${movie ? 1 : 0}`;
   const hit = animeCache.get(key);
@@ -2443,344 +2887,19 @@ async function animeStreams({ title, episode = 1, movie = false }) {
   return [];
 }
 
-/* ---------------- EgyDead (Cloudflare-gated) ---------------- */
-const EGYDEAD_BASE = "https://tv11.egydead.live";
-const EGYDEAD_COOKIE_FILE = path.join(__dirname, "data", "egydead.cookie");
-const EGYDEAD_UA_FILE = path.join(__dirname, "data", "egydead.ua");
-const EGYDEAD_BRIDGE = path.join(__dirname, "tools", "egydead_bridge.py");
-let egydeadCache = new Map();
-
-function egydeadCookie() {
-  if (process.env.EGYDEAD_COOKIE) return process.env.EGYDEAD_COOKIE.trim();
-  try { return readFileSync(EGYDEAD_COOKIE_FILE, "utf8").trim(); } catch { return ""; }
-}
-
-function egydeadUA() {
-  if (process.env.EGYDEAD_UA) return process.env.EGYDEAD_UA.trim();
-  try {
-    const ua = readFileSync(EGYDEAD_UA_FILE, "utf8").trim();
-    if (ua) return ua;
-  } catch {}
-  return UA;
-}
-
-let egydeadRefresh = null;
-let egydeadRefreshAt = 0;
-
-/** Solve Cloudflare with a real Chrome (nodriver) and cache the cookie + UA. */
-function refreshEgydeadCookie(force = false) {
-  if (!force && egydeadCookie()) return Promise.resolve(true);
-  if (egydeadRefresh) return egydeadRefresh;
-  if (Date.now() - egydeadRefreshAt < 60_000) return Promise.resolve(!!egydeadCookie());
-  egydeadRefreshAt = Date.now();
-  const bin = process.platform === "win32"
-    ? path.join(__dirname, ".venv", "Scripts", "python.exe")
-    : path.join(__dirname, ".venv", "bin", "python");
-  const py = existsSync(bin) ? bin : "python3";
-  egydeadRefresh = new Promise((resolve) => {
-    let child;
-    try {
-      child = spawn(py, [path.join(__dirname, "tools", "egydead_cookie.py")], {
-        cwd: __dirname,
-        windowsHide: true,
-        stdio: "ignore",
-      });
-    } catch {
-      egydeadRefresh = null;
-      resolve(false);
-      return;
-    }
-    const done = (ok) => {
-      egydeadRefresh = null;
-      resolve(ok && !!egydeadCookie());
-    };
-    child.on("exit", (code) => done(code === 0));
-    child.on("error", () => done(false));
-  });
-  return egydeadRefresh;
-}
-
-async function egyFetch(url, opts = {}) {
-  const cookie = egydeadCookie();
-  if (!cookie) return null;
-  const headers = {
-    "User-Agent": egydeadUA(),
-    Cookie: cookie,
-    Accept: "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
-    ...(opts.headers || {}),
-  };
-  try {
-    const res = await fetch(url, { ...opts, headers, redirect: "follow", signal: AbortSignal.timeout(20000) });
-    if (res.status === 403 || res.status === 503) void refreshEgydeadCookie(true);
-    return res;
-  } catch {
-    return null;
-  }
-}
-
-function egyClean(html) {
-  return String(html || "").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
-}
-
-async function egySearch(title, type = "movie") {
-  const res = await egyFetch(`${EGYDEAD_BASE}/?s=${encodeURIComponent(title)}`);
-  if (!res || !res.ok) return "";
-  const html = await res.text();
-  const links = [];
-
-  // Search results are <li class="movieItem"><a href=… title="مشاهدة فيلم …"><h1 class="BottomTitle">…
-  const itemRe = /<li[^>]+class="[^"]*movieItem[^"]*"[^>]*>([\s\S]*?)<\/li>/gi;
-  let item;
-  while ((item = itemRe.exec(html)) !== null) {
-    const block = item[1];
-    const href = (block.match(/<a[^>]+href="(https:\/\/tv11\.egydead\.live\/[^"]+)"/i) || [])[1];
-    if (!href) continue;
-    const label = (block.match(/<a[^>]+title="([^"]+)"/i) || [])[1]
-      || (block.match(/<h1[^>]*class="[^"]*BottomTitle[^"]*"[^>]*>([\s\S]*?)<\/h1>/i) || [])[1]
-      || block;
-    links.push({ href, text: egyClean(label) });
-  }
-
-  if (!links.length) {
-    const re = /<a[^>]+href="(https:\/\/tv11\.egydead\.live\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-    let m;
-    while ((m = re.exec(html)) !== null) {
-      const href = m[1];
-      if (/\/(category|series-category|tag|author|page|dmca|contact)\//i.test(href)) continue;
-      links.push({ href, text: egyClean(m[2]) });
-    }
-  }
-  if (!links.length) return "";
-
-  const wanted = norm(title);
-  let best = null;
-  let bestScore = -1;
-  for (const l of links) {
-    if (type === "movie" && /\/(serie|season|episode)\//i.test(l.href)) continue;
-    if (type === "series" && /\/movie\//i.test(l.href)) continue;
-    const t = norm(l.text);
-    const slug = norm(l.href.split("/").filter(Boolean).pop() || "");
-    let score = 0;
-    if (t.includes(wanted) || slug.includes(wanted)) score = 60;
-    if (slug.startsWith(wanted)) score += 15;
-    if (type === "series" && /\/serie\//i.test(l.href)) score += 25;
-    if (/\b(1080|720|2160|web|bluray)\b/i.test(l.text) || /1080|720|2160/.test(slug)) score += 3;
-    if (score > bestScore) { bestScore = score; best = l; }
-  }
-  return best && bestScore > 0 ? best.href : "";
-}
-
-async function egyIframe(pageUrl, title) {
-  const page = await egyFetch(pageUrl);
-  if (!page || !page.ok) return "";
-  const html = await page.text();
-  const iframe = (html.match(/<iframe[^>]+src="(https?:\/\/[^"]+\/iframe\/[A-Za-z0-9]+)"/i) || [])[1];
-  if (iframe) return iframe;
-
-  if (!/<form[^>]+method=["']post["']/i.test(html)) return "";
-  const post = await egyFetch(pageUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded", Referer: pageUrl },
-    body: "View=1",
-  });
-  if (!post || !post.ok) return "";
-  const after = await post.text();
-  return (after.match(/<iframe[^>]+src="(https?:\/\/[^"]+\/iframe\/[A-Za-z0-9]+)"/i) || [])[1] || "";
-}
-
-async function egyMirrorStream(iframeUrl) {
-  const ua = egydeadUA();
-  const page = await fetch(iframeUrl, { headers: { "User-Agent": ua }, signal: AbortSignal.timeout(20000) }).catch(() => null);
-  if (!page || !page.ok) return [];
-  const html = await page.text();
-  const scripts = [...html.matchAll(/<script[^>]*type="application\/json"[^>]*>([\s\S]*?)<\/script>/g)];
-  if (!scripts.length) return [];
-  let pageData;
-  try { pageData = JSON.parse(scripts.pop()[1]); } catch { return []; }
-  const version = pageData.version || "";
-
-  const headers = {
-    "User-Agent": ua,
-    Accept: "text/html, application/xhtml+xml",
-    "X-Requested-With": "XMLHttpRequest",
-    "X-Inertia": "true",
-    "X-Inertia-Partial-Component": "files/mirror/video",
-    "X-Inertia-Partial-Data": "streams",
-  };
-  if (version) headers["X-Inertia-Version"] = version;
-
-  const api = await fetch(iframeUrl, { headers, signal: AbortSignal.timeout(20000) }).catch(() => null);
-  if (!api || !api.ok) return [];
-  const data = await api.json().catch(() => null);
-  const list = data?.props?.streams?.data || [];
-  if (!list.length) return [];
-
-  list.sort((a, b) => {
-    const h = (x) => Number(String(x.resolution || "").split("x")[1] || 0);
-    return h(b) - h(a);
-  });
-
-  const preferred = ["vidmoly", "streamwish", "doodstream", "voe", "mixdrop", "streamruby"];
-  for (const item of list) {
-    const height = Number(String(item.resolution || "").split("x")[1] || 0) || 720;
-    const mirrors = [...(item.mirrors || [])].sort(
-      (a, b) => (preferred.indexOf(a.driver) + 1 || 99) - (preferred.indexOf(b.driver) + 1 || 99),
-    );
-    for (const mirror of mirrors) {
-      let link = String(mirror.link || "");
-      if (link.startsWith("//")) link = `https:${link}`;
-      if (!/^https?:/i.test(link)) continue;
-      if (/streamruby|redirector\.cdnsync|tiktokcdn|ad-site/i.test(link)) continue;
-      if (/\.(mp4|m3u8)(\?|$)/i.test(link)) {
-        return [{ url: link, quality: String(height), type: /\.m3u8/i.test(link) ? "hls" : "mp4", provider: "egydead", headers: { Referer: iframeUrl, "User-Agent": ua }, subtitles: [], language: "ar" }];
-      }
-      const res = await fetch(link, { headers: { "User-Agent": ua, Referer: iframeUrl }, signal: AbortSignal.timeout(15000) }).catch(() => null);
-      if (!res || !res.ok) continue;
-      const text = await res.text();
-      const master = text.match(/https?:\/\/[^"'\\\s]+master\.m3u8[^"'\\\s]*/i)?.[0];
-      if (master && !/tiktokcdn|ad-site|cdnsync/i.test(master)) {
-        return [{ url: master, quality: String(height), type: "hls", provider: "egydead", headers: { Referer: link, "User-Agent": ua }, subtitles: [], language: "ar" }];
-      }
-    }
-  }
-  return [];
-}
-
-function killTree(pid) {
-  if (!pid) return;
-  if (process.platform === "win32") {
-    try { spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }); } catch {}
-  } else {
-    try { process.kill(pid, "SIGKILL"); } catch {}
-  }
-}
-
-const EGYDEAD_HTTP = path.join(__dirname, "tools", "egydead_http.py");
-
-function runJsonScript(script, payload, timeout) {
-  if (!CENIMA_PY || !existsSync(script)) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    let out = "";
-    let done = false;
-    const child = spawn(CENIMA_PY, [script, JSON.stringify(payload)], { cwd: __dirname, windowsHide: true });
-    const finish = (value) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve(value);
-    };
-    const timer = setTimeout(() => {
-      killTree(child.pid);
-      finish(null);
-    }, timeout);
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", () => {});
-    child.on("error", () => finish(null));
-    child.on("close", () => {
-      try {
-        const line = out.trim().split(/\r?\n/).filter(Boolean).pop() || "";
-        finish(line.startsWith("{") ? JSON.parse(line) : null);
-      } catch {
-        finish(null);
-      }
-    });
-  });
-}
-
-function runEgydeadHttp(payload, timeout = 8000) {
-  return runJsonScript(EGYDEAD_HTTP, payload, timeout);
-}
-
-function runEgydeadBridge(payload, timeout = 35000) {
-  return runJsonScript(EGYDEAD_BRIDGE, payload, timeout);
-}
-
-const egydeadMiss = new Map();
-
-function mapEgydeadStreams(list, fallbackReferer = "") {
-  return (list || [])
-    .filter((s) => s.url && /^https?:/i.test(s.url) && !/streamruby|cdnsync|tiktokcdn|ad-site/i.test(s.url))
-    .map((s) => ({
-      url: String(s.url),
-      quality: String(s.quality || "1080"),
-      type: s.type === "hls" ? "hls" : "mp4",
-      provider: "egydead",
-      headers: { Referer: s.referer || fallbackReferer || EGYDEAD_BASE + "/", "User-Agent": egydeadUA() },
-      subtitles: [],
-      language: "ar",
-      title: `Arabic · ${s.label || "HLS"}`,
-    }));
-}
-
-async function egydeadStreams({ title, type, season, episode }) {
-  title = String(title || "").replace(/\0/g, "").trim();
-  if (!title) return [];
-  const key = `${String(title).toLowerCase()}|${type}|${season || 0}|${episode || 0}`;
-  const hit = egydeadCache.get(key);
-  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.streams;
-  const miss = egydeadMiss.get(key);
-  if (miss && Date.now() - miss < 90_000) return [];
-
-  // Fast path: curl_cffi + the saved clearance can read the CDN1 player in ~2–4 s.
-  const fast = await runEgydeadHttp({ title, type, season, episode }, 8000);
-  if (fast?.ok && Array.isArray(fast.streams) && fast.streams.length) {
-    const streams = mapEgydeadStreams(fast.streams);
-    if (streams.length) {
-      egydeadCache.set(key, { at: Date.now(), streams });
-      capMap(egydeadCache, 100);
-      return streams;
-    }
-  }
-
-  // Preferred path: a real Chrome drives EgyDead + the obfuscated hosters.
-  const bridged = await runEgydeadBridge({ title, type, season, episode }, 35000);
-  if (bridged?.ok && Array.isArray(bridged.streams) && bridged.streams.length) {
-    const streams = mapEgydeadStreams(bridged.streams);
-    if (streams.length) {
-      egydeadCache.set(key, { at: Date.now(), streams });
-      capMap(egydeadCache, 100);
-      return streams;
-    }
-  }
-  egydeadMiss.set(key, Date.now());
-  if (bridged !== null) return [];
-
-  // Fallback: plain HTTP path (works for CDN1 iframe pages when a cookie is saved).
-  if (!egydeadCookie()) await refreshEgydeadCookie();
-  if (!egydeadCookie()) return [];
-
-  try {
-    const pageUrl = await egySearch(title);
-    if (!pageUrl) return [];
-    const iframe = await egyIframe(pageUrl, title);
-    if (!iframe) return [];
-    const streams = await egyMirrorStream(iframe);
-    egydeadCache.set(key, { at: Date.now(), streams });
-    return streams;
-  } catch {
-    return [];
-  }
-}
-
 async function runProviders({ id, type, season, episode, title, anime, onBatch, budgetMs = 15000 }) {
   const startedAt = Date.now();
   const isAnime = !!anime || type === "anime";
   const kind = isAnime ? "anime" : type === "movie" ? "movie" : "series";
   const prefix = (/^([a-z0-9][a-z0-9-]*)_/i.exec(String(id)) || [])[1]?.toLowerCase() || "";
-  // Catalog rows for disabled providers stay searchable. Their ids run the
-  // title-based generic providers (Akwam/VixSrc/CimaCloud/EgyDead) instead of a
-  // native scraper that no longer works.
-  const DEAD_NATIVE = DEAD_PROVIDER_PREFIXES;
-  const deadNative = Boolean(prefix && DEAD_NATIVE.has(prefix));
-  const NATIVE_ONLY = new Set(["3isk", "aia2tv", "alooy", "qdrama", "shahidwbas", "ako", "krtoon"]);
-
-  const all = (PROVIDERS[kind] || PROVIDERS.movie).filter(
-    (p) => !NATIVE_ONLY.has(p) || p === prefix,
-  );
+  // Catalog rows left over from retired scrapers stay browsable; their ids are
+  // resolved by title through EgyDead/EgyBest instead of a native scraper.
+  const all = PROVIDERS[kind] || PROVIDERS.movie;
+  const deadNative = Boolean(prefix && !all.includes(prefix));
   const healthy = all.filter(providerReady);
   const base = healthy.length ? healthy : all; // never leave the user with zero providers
 
-  // Provider-native ids ("myseed_…", "shahidwbas_…") go straight to their own source.
+  // Provider-native ids ("egydead_…") go straight to their own source.
   const native = prefix && base.includes(prefix) ? prefix : "";
   let order = native ? [native, ...base.filter((p) => p !== native)] : base;
 
@@ -2928,20 +3047,6 @@ async function runProviders({ id, type, season, episode, title, anime, onBatch, 
     if (out.length >= 1 && batchesRun >= 2) break;
   }
 
-  if (!out.length && Date.now() - startedAt < 20000) {
-    try {
-      const extra = await withTimeout(cenimaStreams({ id, type, season, episode }), 7000);
-      const fresh = [];
-      for (const s of extra) {
-        if (seen.has(s.url)) continue;
-        seen.add(s.url);
-        out.push(s);
-        fresh.push(s);
-      }
-      if (fresh.length && onBatch) onBatch(fresh, out);
-    } catch {}
-  }
-
   return { out, order };
 }
 
@@ -2954,7 +3059,8 @@ const streamKey = ({ id, type, season, episode, anime, title }) => {
   const prefix = (/^([a-z0-9][a-z0-9-]*)_/i.exec(String(id || "")) || [])[1]?.toLowerCase() || "";
   // Title matters only for dead-provider fallback, where the same id is resolved
   // by searching a different title.
-  const titleKeyPart = DEAD_PROVIDER_PREFIXES.has(prefix) ? `:${norm(title || "").slice(0, 80)}` : "";
+  const foreignPrefix = prefix && !["egydead", "egybest", "anicli"].includes(prefix);
+  const titleKeyPart = foreignPrefix ? `:${norm(title || "").slice(0, 80)}` : "";
   return `${type}:${anime ? 1 : 0}:${id}:${type === "movie" ? 0 : season || 0}:${type === "movie" ? 0 : episode || 0}${titleKeyPart}`;
 };
 
@@ -3001,12 +3107,6 @@ async function resolveStreams(args) {
 
   inflightStreams.set(key, job);
   return job;
-}
-
-function buildEmbeds(id, type, season, episode) {
-  // ABYSS intentionally exposes only its two tested Arabic sources. Third-party
-  // embed mirrors were unreliable and added 12 dead iframes to every title.
-  return [];
 }
 
 /* ------------------------------------------------------------------ */
@@ -3481,7 +3581,7 @@ function send(res, req, status, body, type, cache = "no-store") {
   };
   if (/text\/html/i.test(type)) {
     headers["Content-Security-Policy"] =
-      "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' blob: data: https:; connect-src 'self' https:; frame-src 'none'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'";
+      "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: https:; media-src 'self' blob: data: https:; connect-src 'self' https:; frame-src https://www.youtube-nocookie.com https://www.youtube.com; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'";
   }
 
   if (req && req.headers["if-none-match"] === etag) {
@@ -4032,26 +4132,41 @@ const server = http.createServer(async (req, res) => {
       try { target = new URL(raw); } catch { return json(res, 400, { error: "bad image url" }); }
       const host = target.hostname.toLowerCase();
       const allowed =
+        /(^|\.)mangakatana\.com$/.test(host) ||
         /(^|\.)2xstorage\.com$/.test(host) || /(^|\.)appswat\.com$/.test(host) ||
         /(^|\.)mangadex\.org$/.test(host) || /(^|\.)mangadex\.network$/.test(host) || /(^|\.)mangalik\.net$/.test(host) ||
+        /(^|\.)mangaleknet\.com$/.test(host) || /(^|\.)lekmanga\.online$/.test(host) || /(^|\.)lekmanga\.site$/.test(host) ||
+        /(^|\.)manga-leko\.site$/.test(host) ||
         /(^|\.)mangalekpro\.com$/.test(host) || /(^|\.)manga-spark\.com$/.test(host) ||
         /(^|\.)like-manga\.net$/.test(host) ||
         /(^|\.)xoxocomic\.com$/.test(host) ||
         /(^|\.)weebcentral\.com$/.test(host) ||
         /(^|\.)compsci88\.com$/.test(host) ||
         /(^|\.)lastation\.us$/.test(host) ||
+        /(^|\.)planeptune\.us$/.test(host) ||
         /(^|\.)novelphoenix\.com$/.test(host) ||
+        /(^|\.)freewebnovel\.com$/.test(host) ||
+        /(^|\.)novelfull\.com$/.test(host) ||
+        /(^|\.)readnovelfull\.com$/.test(host) ||
+        /(^|\.)novgo\.net$/.test(host) ||
         /(^|\.)comick\.(pictures|dev|io)$/.test(host) || /(^|\.)shamela\.ws$/.test(host) ||
         /(^|\.)gutenberg\.org$/.test(host);
       if (!allowed) return json(res, 403, { error: "image host not allowed" });
-      const referer = host.includes("appswat") ? "https://appswat.com/" :
+      const referer = host.includes("mangakatana") ? "https://mangakatana.com/" :
+        host.includes("appswat") ? "https://appswat.com/" :
         host.includes("mangadex") ? "https://mangadex.org/" :
         host.includes("2xstorage") ? "https://www.mangagoku.com/" :
-        host.includes("mangalik") || host.includes("tempsolo") ? "https://mangalik.net/" :
-        host.includes("like-manga") || host.includes("manga-spark") ? "https://mangalekpro.com/" :
+        // Keiyoushi Mangalek mirrors (covers/pages live on mangalek.<mirror> subdomains)
+        host.includes("tempsolo") ? "https://mangaleknet.com/" :
+        /(^|\.)(mangaleknet\.com|lekmanga\.online|lekmanga\.site|manga-leko\.site|like-manga\.net|mangalik\.net)$/.test(host) ? `https://${host.replace(/^mangalek\./, "")}/` :
+        host.includes("manga-spark") ? "https://mangalekpro.com/" :
         host.includes("xoxocomic") ? "https://xoxocomic.com/" :
         host.includes("weebcentral") ? "https://weebcentral.com/" :
-        host.includes("lastation") || host.includes("compsci88") ? "https://weebcentral.com/" :
+        host.includes("freewebnovel") ? "https://freewebnovel.com/" :
+        host.includes("readnovelfull") ? "https://readnovelfull.com/" :
+        host.includes("novelfull") ? "https://novelfull.com/" :
+        host.includes("novgo") ? "https://novgo.net/" :
+        host.includes("lastation") || host.includes("compsci88") || host.includes("planeptune") ? "https://weebcentral.com/" :
         host.includes("comick") ? "https://comick.io/" : "";
       const width = Math.max(0, Math.min(1600, Math.floor(Number(url.searchParams.get("w") || 0) || 0)));
       if (width && process.env.ABYSS_IMAGE_RESIZE !== "0") {
@@ -4074,12 +4189,36 @@ const server = http.createServer(async (req, res) => {
           }
         } catch {}
       }
+      // Direct fetch first; Cloudflare-walled hosts (XOXO, Manga Lek) 403 it,
+      // so fall back to the reader worker, which fetches through the warm
+      // Chrome helper's cleared session (tools/reader_server.py /image).
+      const viaReaderWorker = async () => {
+        const resized = await fetch(`${READER_SERVER_URL}/image`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: target.href, width: 1600, quality: 82, referer }),
+          signal: AbortSignal.timeout(90000),
+        });
+        if (!resized.ok || !/^image\//.test(resized.headers.get("content-type") || "")) return false;
+        const buffer = Buffer.from(await resized.arrayBuffer());
+        res.writeHead(200, {
+          "Content-Type": resized.headers.get("content-type") || "image/webp",
+          "Content-Length": buffer.length,
+          "Cache-Control": "public, max-age=604800, immutable",
+          "X-Content-Type-Options": "nosniff",
+        });
+        res.end(buffer);
+        return true;
+      };
       try {
         const upstream = await fetch(target.href, {
           headers: { "User-Agent": host.includes("mangadex") ? "ABYSS/2.1 (reader; contact: example@example.com)" : UA, ...(referer ? { Referer: referer } : {}) },
           signal: AbortSignal.timeout(30000),
         });
-        if (!upstream.ok) return json(res, 502, { error: "image unavailable" });
+        if (!upstream.ok) {
+          try { if (await viaReaderWorker()) return; } catch {}
+          return json(res, 502, { error: "image unavailable" });
+        }
         const type = upstream.headers.get("content-type") || "image/webp";
         const buffer = Buffer.from(await upstream.arrayBuffer());
         res.writeHead(200, {
@@ -4090,6 +4229,7 @@ const server = http.createServer(async (req, res) => {
         });
         return res.end(buffer);
       } catch (error) {
+        try { if (await viaReaderWorker()) return; } catch {}
         console.error("reader image failed:", target.href, error?.name, error?.message);
         return json(res, 504, { error: "image timeout" });
       }
@@ -4172,6 +4312,155 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, status: "running", progress: job.progress });
     }
 
+    if (p === "/api/read/translate-manga") {
+      if (req.method !== "POST") return json(res, 405, { error: "use POST" });
+      if (!NV_KEY) {
+        return json(res, 503, {
+          error: "translation_not_configured",
+          message: "Translation is not configured on this server. Set NVIDIA_API_KEY and restart ABYSS.",
+        });
+      }
+      if (!PYTHON || !existsSync(MANGA_OCR_SCRIPT)) return json(res, 503, { error: "ocr_unavailable" });
+      const input = await readBody(req, 4096);
+      const kind = String(input.kind || "").toLowerCase();
+      const source = String(input.source || "").toLowerCase();
+      const id = String(input.id || "").slice(0, 500);
+      const chapter = String(input.chapter || "").slice(0, 200);
+      const force = Boolean(input.force);
+      const allowed = READER_SOURCES[kind];
+      if ((kind !== "manga" && kind !== "comic") || !allowed?.has(source) || MANGA_ARABIC_SOURCES.has(source) || !id || !chapter) {
+        return json(res, 400, { error: "unsupported_manga_translation_source" });
+      }
+      const baseArgs = ["--kind", kind, "--source", source, "--lang", "en", "--page", "1"];
+      const contentArgs = ["content", ...baseArgs, "--id", id, "--chapter", chapter];
+      const content = await cachedReader(contentArgs.join("\u0001"), contentArgs, 180000);
+      if (!content || content.error) {
+        return json(res, 502, { error: "chapter_unavailable", message: content?.error || "The chapter could not be loaded from the source." });
+      }
+      const allImages = (content.images || []).map(String).filter(Boolean);
+      if (!allImages.length) return json(res, 422, { error: "no_pages", message: "This chapter has no page images to translate." });
+      const truncated = allImages.length > MANGA_TR_MAX_PAGES;
+      const images = allImages.slice(0, MANGA_TR_MAX_PAGES);
+      const key = hashText(`${kind}\u0001${source}\u0001${id}\u0001${chapter}\u0001${images.length}\u0001${images[0]}`);
+      const cacheFile = path.join(MANGA_TR_DIR, `${key.slice(0, 40)}.json`);
+      const runningId = mangaTrRunning.get(key);
+      const running = runningId ? mangaTrJobs.get(runningId) : null;
+      if (running && running.status === "running") {
+        return json(res, 202, { ok: true, status: "running", jobId: running.id, progress: running.progress });
+      }
+      if (!force) {
+        try {
+          const saved = JSON.parse(await readFile(cacheFile, "utf8"));
+          if (saved?.status === "complete" && saved.letterVersion === MANGA_LETTER_VERSION && saved.trVersion === MANGA_TR_VERSION && saved.ocrEngine === MANGA_OCR_ENGINE) {
+            return json(res, 200, { ok: true, status: "complete", cached: true, translation: saved });
+          }
+          // Older caches keep OCR, then leftover English is retried and pages are relettered.
+          if (saved?.status === "complete" && saved.ocrEngine === MANGA_OCR_ENGINE && saved.trVersion === MANGA_TR_VERSION && Array.isArray(saved.pages)) {
+            await mkdir(MANGA_TR_DIR, { recursive: true });
+            const jobId = crypto.randomUUID();
+            const jobFile = path.join(MANGA_TR_DIR, `${jobId}.job.json`);
+            const pages = images.map((image, i) => ({
+              page: i + 1,
+              url: `http://127.0.0.1:${PORT}/api/read/image?url=${encodeURIComponent(image)}&w=1400`,
+            }));
+            await writeFile(jobFile, JSON.stringify({ pages }), "utf8");
+            const needsRepair = saved.trVersion !== MANGA_TR_VERSION;
+            const job = {
+              id: jobId, key, cacheFile, jobFile, progressFile: path.join(MANGA_TR_DIR, `${jobId}.progress.json`),
+              status: "running", phase: needsRepair ? "translate" : "letter",
+              kind, source, idValue: id, chapter,
+              title: saved.title || "", chapterTitle: saved.chapterTitle || "",
+              truncated,
+              progress: { phase: needsRepair ? "translate" : "letter", done: 0, total: saved.pages.length },
+              result: null, error: null,
+              createdAt: Date.now(), updatedAt: Date.now(),
+            };
+            mangaTrJobs.set(jobId, job);
+            mangaTrRunning.set(key, jobId);
+            (async () => {
+              try {
+                const leftoverBefore = (saved.pages || []).reduce((n, page) => n + (page.lines || []).filter(mangaLineNeedsFix).length, 0);
+                const repaired = needsRepair ? await repairMangaPages(saved.pages, job) : saved.pages;
+                const leftoverAfter = (repaired || []).reduce((n, page) => n + (page.lines || []).filter(mangaLineNeedsFix).length, 0);
+                const ok = await letterMangaPages(job, repaired);
+                const record = {
+                  ...saved,
+                  pages: repaired,
+                  trVersion: (!needsRepair || leftoverAfter < leftoverBefore || leftoverAfter === 0) ? MANGA_TR_VERSION : (saved.trVersion || ""),
+                  letterVersion: ok ? MANGA_LETTER_VERSION : "",
+                  letterKey: ok ? key.slice(0, 40) : "",
+                };
+                await writeFile(cacheFile, JSON.stringify(record), "utf8");
+                job.result = record;
+                job.status = "complete";
+              } catch (error) {
+                job.status = "error";
+                job.error = { code: "MANGA_LETTER_FAILED", message: String(error?.message || "Lettering failed.").slice(0, 300) };
+              } finally {
+                mangaTrRunning.delete(key);
+                await clearMangaJobFiles(job);
+                await sweepMangaTranslationCache(job.status === "complete" ? "complete" : "failed");
+                setTimeout(() => mangaTrJobs.delete(jobId), 30 * 60 * 1000).unref?.();
+              }
+            })();
+            return json(res, 202, { ok: true, status: "running", jobId, progress: job.progress });
+          }
+        } catch {}
+      } else {
+        await unlink(cacheFile).catch(() => {});
+      }
+      const infoArgs = ["info", ...baseArgs, "--id", id];
+      const info = await cachedReader(infoArgs.join("\u0001"), infoArgs, 60000).catch(() => null);
+      await mkdir(MANGA_TR_DIR, { recursive: true });
+      const jobId = crypto.randomUUID();
+      const jobFile = path.join(MANGA_TR_DIR, `${jobId}.job.json`);
+      const progressFile = path.join(MANGA_TR_DIR, `${jobId}.progress.json`);
+      const pages = images.map((image, i) => ({
+        page: i + 1,
+        url: `http://127.0.0.1:${PORT}/api/read/image?url=${encodeURIComponent(image)}&w=1400`,
+      }));
+      await writeFile(jobFile, JSON.stringify({ pages }), "utf8");
+      const job = {
+        id: jobId, key, cacheFile, jobFile, progressFile,
+        status: "running", phase: "ocr",
+        kind, source, idValue: id, chapter,
+        title: info?.title || content.title || "",
+        chapterTitle: content.title || "",
+        truncated,
+        progress: { phase: "ocr", done: 0, total: images.length },
+        result: null, error: null,
+        createdAt: Date.now(), updatedAt: Date.now(),
+      };
+      mangaTrJobs.set(jobId, job);
+      mangaTrRunning.set(key, jobId);
+      runMangaTrJob(job).catch(() => {});
+      return json(res, 202, { ok: true, status: "running", jobId, progress: job.progress });
+    }
+
+    if (p === "/api/read/manga-letter") {
+      if (req.method !== "GET") return json(res, 405, { error: "use GET" });
+      const key = String(url.searchParams.get("key") || "");
+      const page = Math.max(1, Math.min(200, Math.floor(Number(url.searchParams.get("page") || 0) || 0)));
+      if (!/^[a-f0-9]{16,40}$/.test(key) || !page) return json(res, 400, { error: "bad letter request" });
+      const file = path.join(MANGA_TR_DIR, key, `page-${String(page).padStart(3, "0")}.webp`);
+      if (!file.startsWith(MANGA_TR_DIR) || !existsSync(file)) return json(res, 404, { error: "lettered page missing" });
+      const buf = await readFile(file);
+      res.writeHead(200, { "Content-Type": "image/webp", "Cache-Control": "public, max-age=86400" });
+      res.end(buf);
+      return;
+    }
+
+    if (p === "/api/read/translate-manga/status") {
+      if (req.method !== "GET") return json(res, 405, { error: "use GET" });
+      const job = mangaTrJobs.get(String(url.searchParams.get("jobId") || ""));
+      if (!job) {
+        return json(res, 404, { error: "translation_job_missing", message: "This translation job is no longer available. Try again." });
+      }
+      if (job.status === "complete") return json(res, 200, { ok: true, status: "complete", translation: job.result, progress: job.progress });
+      if (job.status === "error") return json(res, 200, { ok: false, status: "error", error: job.error, progress: job.progress });
+      return json(res, 200, { ok: true, status: "running", progress: job.progress });
+    }
+
     if (p.startsWith("/api/read/")) {
       if (req.method !== "POST") return json(res, 405, { error: "use POST" });
       const input = await readBody(req, 4096);
@@ -4206,7 +4495,7 @@ const server = http.createServer(async (req, res) => {
       }
       const args = [command, ...base, ...extra];
       const key = args.join("\u0001");
-      const value = await cachedReader(key, args, command === "content" ? 120000 : 90000);
+      const value = await cachedReader(key, args, command === "content" ? 180000 : 150000);
       if (!value) return json(res, 503, { error: "Reader service is unavailable" });
       if (value.error) return json(res, 502, { error: value.error });
       return json(res, 200, value, "no-store");
@@ -5156,16 +5445,6 @@ const server = http.createServer(async (req, res) => {
       }));
     }
 
-    if (p === "/api/embeds") {
-      const rawId = url.searchParams.get("id") || "";
-      const type = url.searchParams.get("type") || "movie";
-      const imdb = await imdbFromTmdb(rawId, type);
-      return json(res, 200, {
-        imdb,
-        embeds: buildEmbeds(imdb, type, Number(url.searchParams.get("s") || 1), Number(url.searchParams.get("e") || 1)),
-      });
-    }
-
     if (p === "/api/subs") {
       const id = url.searchParams.get("id") || "";
       const type = url.searchParams.get("type") || "movie";
@@ -5205,23 +5484,6 @@ const server = http.createServer(async (req, res) => {
         "Cache-Control": "public, max-age=3600",
       });
       return res.end(srtToVtt(text));
-    }
-
-    if (p === "/api/cenima/status") {
-      const status = await runCenima(["status"], 20000);
-      return json(res, 200, {
-        available: !!status?.ok,
-        python: CENIMA_PY ? path.basename(CENIMA_PY) : null,
-        version: status?.version || null,
-        error: status?.error || null,
-      });
-    }
-
-    if (p === "/api/cenima/search") {
-      const q = url.searchParams.get("q") || "";
-      if (!q) return json(res, 400, { error: "missing q" });
-      const result = await runCenima(["search", "--query", q]);
-      return json(res, 200, result || { ok: false, error: "bridge unavailable" });
     }
 
     if (p === "/api/resolve/stream") {
@@ -5467,7 +5729,7 @@ let lekSolverProc = null;
 function spawnLekSolver() {
   try {
     const log = openSync(path.join(__dirname, "data", "lek-solver.log"), "a");
-    lekSolverProc = spawn(CENIMA_PY, [LEK_SOLVER], {
+    lekSolverProc = spawn(PYTHON, [LEK_SOLVER], {
       cwd: __dirname,
       env: { ...process.env, PYTHONIOENCODING: "utf-8" },
       stdio: ["ignore", log, log],
@@ -5483,7 +5745,7 @@ function spawnLekSolver() {
 }
 
 function startLekSolver() {
-  if (process.env.ABYSS_LEK === "0" || !CENIMA_PY || !existsSync(LEK_SOLVER)) return;
+  if (process.env.ABYSS_LEK === "0" || !PYTHON || !existsSync(LEK_SOLVER)) return;
   fetch(LEK_HEALTH, { signal: AbortSignal.timeout(1500) })
     .then((res) => res.json())
     .then((state) => { if (!state?.ready) spawnLekSolver(); })
@@ -5491,6 +5753,7 @@ function startLekSolver() {
 }
 
 server.listen(PORT, HOST, () => {
+  sweepMangaTranslationCache("startup").catch(() => {});
   const ifaces = Object.entries(os.networkInterfaces()).flatMap(([name, list]) =>
     (list || []).filter((i) => i.family === "IPv4" && !i.internal).map((i) => ({ name, address: i.address })),
   );
@@ -5500,7 +5763,7 @@ server.listen(PORT, HOST, () => {
   console.log(`  listen: ${HOST}${HOST === "127.0.0.1" ? " (local only — set HOST=0.0.0.0 for watch parties)" : ""}`);
   console.log(`  NVIDIA smart search: ${NV_KEY ? "on" : "off (set NVIDIA_API_KEY)"}`);
   console.log(`  TMDB cast: ${TMDB_KEY ? "on" : "off"}`);
-  console.log(`  cenima bridge: ${CENIMA_PY ? path.basename(CENIMA_PY) : "off"}`);
+  console.log(`  python: ${PYTHON ? path.basename(PYTHON) : "off"}`);
   console.log(`  video sources: EgyDead, EgyBest\n`);
 
   // Warm only the lightweight suggestion index. The old browse warm-up fanned

@@ -134,16 +134,6 @@ blocked, run it at home behind the tunnel instead.
 
 ---
 
-## Option 3 — Render free (demo only)
-
-The repo ships `render.yaml`; connect the repo and Render builds it. Free is
-**512 MB / 0.1 CPU / 750 h/month**, sleeps after 15 min idle, and since April
-2026 the Hobby workspace has **5 GB bandwidth** (then $0.15/GB). SSE works while
-awake, but a spin-down kills parties; 5 GB is a few hours of video. Good for a
-public demo, not for daily watching.
-
-Set the keys in the dashboard (the `render.yaml` marks them `sync: false`).
-
 ## What not to use
 
 - **Vercel / Netlify**: serverless functions cap execution and do not proxy long
@@ -166,17 +156,13 @@ Set the keys in the dashboard (the `render.yaml` marks them `sync: false`).
 - Parties, stream cache and subtitle cache are **in memory**: a restart ends
   rooms. Cross-device progress is stored in `data/sync/` — mount that folder as a
   volume on Docker/Paas or it is lost on redeploy.
-- The Python reader bridge (novels, manga, classics) is installed in the Docker image with `requests` and `beautifulsoup4`. The optional `cenima` and anime bridges still require extra packages.
-  The **anime bridge** also needs `.venv` + `pip install ani-cli-arabic`; a plain
-  Docker deploy has no anime direct sources (embeds still work).
+- The Python reader bridge (novels, manga, classics) is installed in the Docker image with `requests` and `beautifulsoup4`. The **anime bridge** also needs `.venv` + `pip install ani-cli-arabic`; a plain Docker deploy has no anime direct sources.
 - **Manga Lek** needs Playwright and Google Chrome. The image installs Chrome and
   `xvfb`; `docker-entrypoint.sh` starts a virtual display so the helper can run a
   headed browser. Give the service at least **1 GB RAM**. If Chrome cannot clear
   Cloudflare from the host IP, the source reports a friendly error and the rest
   of the library keeps working; set `ABYSS_LEK=0` to skip it entirely.
-- **EgyDead** needs a real Chrome driven by `nodriver` (`pip install nodriver`)
-  plus its persistent profile. A plain Docker image has no browser, so EgyDead is
-  skipped there; on a desktop install it works automatically.
+- **EgyDead** and **EgyBest** are pure HTTP and need no browser or extra package.
 - Free tiers may suspend streaming traffic; Cloudflare's terms discourage serving
   video through the free CDN. Use a small VPS if this becomes daily use.
 
@@ -185,23 +171,18 @@ Set the keys in the dashboard (the `render.yaml` marks them `sync: false`).
 `GET /api/health` returns `{ ok, uptime, node }` — use it for Render, systemd or
 an uptime monitor.
 
-## Moving the folio.dynv6.net domain to ABYSS (Northflank)
+## Domain and service (Northflank)
 
 The DNS name is a CNAME to Northflank:
 
 `www.folio.dynv6.net` → `www.folio.dynv6.net.looe-tbxg.dns.northflank.app`
 
-Deploy ABYSS as the replacement service:
+ABYSS runs as a single service:
 
-1. Open <https://app.northflank.com>, project **looe-tbxg**.
-2. Create a **Service → Build from Git** using `https://github.com/AdamKhelXII/abyss`, branch `main`, Dockerfile build.
-3. Port **8080**, health check `/api/health`, one instance.
-4. Add env vars: `TMDB_API_KEY`, `NVIDIA_API_KEY` (also enables chapter translation), optional `NVIDIA_TRANSLATION_MODEL`, `TMDB_LANG=en-US`, `PORT=8080`, and `ABYSS_PUBLIC_HOSTS=www.folio.dynv6.net` (comma-separate multiple domains). PaaS `*.code.run` / `*.northflank.app` hosts are allowed automatically.
-5. Deploy and wait for `https://<service>.northflank.app/api/health` → `{"ok":true}`.
-6. In the old Folio service, remove the custom domain `www.folio.dynv6.net`.
-7. In the new ABYSS service, add the custom domain `www.folio.dynv6.net`.
-8. Delete the old Folio service after the domain resolves to ABYSS.
-9. Keep the dynv6 DNS record as-is; it already points at Northflank.
+1. Project **loo-tbxg** → service **abyss**, built from `https://github.com/AdamKhelXII/abyss`, branch `main`, Dockerfile build.
+2. Port **8080**, health check `/api/health`, one instance.
+3. Env: `TMDB_API_KEY`, `NVIDIA_API_KEY` (also enables chapter translation), optional `NVIDIA_TRANSLATION_MODEL`, `TMDB_LANG=en-US`, `PORT=8080`, and `ABYSS_PUBLIC_HOSTS=www.folio.dynv6.net`. PaaS `*.code.run` / `*.northflank.app` hosts are allowed automatically.
+4. Deploy and wait for `https://<service>.northflank.app/api/health` → `{"ok":true}`.
 
 The ABYSS Dockerfile installs Python 3, `requests`, `beautifulsoup4`, Playwright, Google Chrome and Xvfb, so the native reader and the Manga Lek helper work in production. Allow ~1 GB RAM for the first Manga Lek request while Chrome warms up.
 
@@ -210,7 +191,6 @@ The ABYSS Dockerfile installs Python 3, `requests`, `beautifulsoup4`, Playwright
 - Service **abyss** in the Northflank project, Europe-West, `nf-compute-20`
   (`0.2 vCPU / 512 MB`).
 - `https://www.folio.dynv6.net` maps to **abyss:8080**, health `/api/health`.
-- The old `folio-web` and `folio-source` services are deleted.
 - The free 512 MB plan runs `ABYSS_LEK=0`: Manga Lek catalog, search and covers
   work, and detail pages link the latest chapters directly to Manga Lek. The
   full in-app Manga Lek reader needs a 1 GB+ compute plan so Chrome can stay

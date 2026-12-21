@@ -11,8 +11,8 @@
   "display_override": ["window-controls-overlay", "standalone"],
   "orientation": "any",
   "categories": ["entertainment", "video"],
-  "background_color": "#07090b",
-  "theme_color": "#07090b",
+  "background_color": "#0c0b0a",
+  "theme_color": "#0c0b0a",
   "icons": [
     {
       "src": "/icon-192.png",

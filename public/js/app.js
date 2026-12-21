@@ -80,6 +80,7 @@ function cdnImg(url, w = 342, q = 70) {
 /* Poster failed: retry the raw origin once (wsrv can miss), then show a placeholder. */
 function imgFail(img) {
   if (!img || img.dataset.fallback === "done") return;
+  if (img.closest(".manga-page")) return;
   const src = img.currentSrc || img.src || "";
   if (!img.dataset.fallback && /wsrv\.nl/.test(src)) {
     try {
@@ -107,6 +108,15 @@ document.addEventListener("error", (e) => {
   if (el && el.tagName === "IMG") imgFail(el);
 }, true);
 window.imgFail = imgFail;
+
+/* Inline on*="" handlers are blocked by the CSP (script-src 'self'), so small
+   page actions go through data-action instead. */
+document.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-action]");
+  if (!el) return;
+  if (el.dataset.action === "reload") location.reload();
+  else if (el.dataset.action === "focus") document.getElementById(el.dataset.target || "")?.focus();
+});
 
 function posterSrc(item) {
   const p = posterOf(item);
@@ -215,6 +225,10 @@ function addRecent(q) {
   const list = getRecent().filter((x) => x !== query);
   list.unshift(query);
   try { localStorage.setItem(pk("recent"), JSON.stringify(list.slice(0, 8))); } catch {}
+}
+
+function removeRecent(q) {
+  try { localStorage.setItem(pk("recent"), JSON.stringify(getRecent().filter((x) => x !== q))); } catch {}
 }
 
 function getList() {
@@ -358,6 +372,8 @@ function toggleList(item) {
       type: item.type,
       group: item.group || "",
       year: item.year || "",
+      rating: item.rating || "",
+      at: Date.now(),
     };
   }
   try { localStorage.setItem(pk("list"), JSON.stringify(list)); } catch {}
@@ -507,20 +523,19 @@ function card(item, opts = {}) {
   const rank = opts && opts.rank ? opts.rank : 0;
   const rate = num(item.rating);
   const poster = posterSrc(item) || "/favicon.svg";
-  const source = sourceLabel(item.id);
   const kindLabel = item.type === "series" ? "Series" : item.type === "anime" ? "Anime" : "Movie";
-  const sub = [kindLabel, item.year].filter(Boolean).join(" · ");
+  const clean = cleanTitle(item);
+  const sub = [kindLabel, clean.year].filter(Boolean).join(" · ");
   return `
     <a class="card" href="#/title/${encodeURIComponent(item.id)}" data-card="${esc(item.id)}">
       <div class="card__img">
         ${rank ? `<span class="card__rank">${rank}</span>` : ""}
-        <img src="${esc(poster)}" ${poster === "/favicon.svg" ? "" : posterSet(item)} alt="${esc(displayName(item.name))}" loading="lazy" decoding="async" width="342" height="513"
+        <img src="${esc(poster)}" ${poster === "/favicon.svg" ? "" : posterSet(item)} alt="${esc(clean.name)}" loading="lazy" decoding="async" width="342" height="513"
              />
         ${rate && !rank ? `<span class="card__rate">${rate.toFixed(1)}</span>` : ""}
-        ${source ? `<span class="card__src">${esc(source)}</span>` : ""}
       </div>
       <div class="card__body">
-        <p class="card__name" dir="auto">${esc(displayName(item.name))}</p>
+        <p class="card__name" dir="auto">${esc(clean.name)}</p>
         <p class="card__sub"><bdi dir="ltr">${esc(sub)}</bdi></p>
       </div>
     </a>`;
@@ -542,7 +557,7 @@ function progressCard(p) {
       </div>
       <div class="card__body">
         <p class="card__name">${esc(displayName(p.name || ""))}</p>
-        <p class="card__sub">${p.type === "series" ? `S${p.season || 1} · E${p.episode || 1}` : `${pct}%`}</p>
+        <p class="card__sub">${p.type === "series" ? `S${p.season || 1} · E${p.episode || 1}` : pct ? `${pct}% watched` : "Start watching"}</p>
       </div>
     </a>`;
 }
@@ -557,7 +572,7 @@ function railSection(title, note, items, moreHref) {
       <div class="wrap">
         <div class="sect__head">
           <h2 class="sect__title">${esc(title)} ${note ? `<span class="sect__note">${esc(note)}</span>` : ""}</h2>
-          ${moreHref ? `<a class="sect__more" href="${moreHref}">View all ←</a>` : ""}
+          ${moreHref ? `<a class="sect__more" href="${moreHref}">View all →</a>` : ""}
         </div>
         <div class="rail">${items.map(card).join("")}</div>
       </div>
@@ -566,12 +581,18 @@ function railSection(title, note, items, moreHref) {
 
 /* ---------------------------------------------------------- hero */
 
+/* Size the backdrop to the screen: a phone was downloading the 1280px desktop image. */
+function heroWidth() {
+  const px = Math.min(window.innerWidth || 1280, 1920) * Math.min(window.devicePixelRatio || 1, 2);
+  return [640, 960, 1280, 1920].find((w) => w >= px * 0.85) || 1920;
+}
+
 function setHeroImage(bg, item) {
   const candidates = [
     hi(item.background || "", "large"),
     hi(item.background || "", "medium"),
     hi(item.poster || "", "large"),
-  ].filter(Boolean).map((u) => cdnImg(u, 1280, 78));
+  ].filter(Boolean).map((u) => cdnImg(u, heroWidth(), 78));
   let i = 0;
   const tryNext = () => {
     if (i >= candidates.length) return;
@@ -611,9 +632,9 @@ function paintHero(item) {
         <a class="btn btn--ghost" href="#/title/${encodeURIComponent(item.id)}">Details</a>
       </div>
     </div>
-    <a class="hero__poster" href="#/title/${encodeURIComponent(item.id)}" aria-label="${esc(displayName(item.name))}">
+    ${window.matchMedia("(min-width: 821px)").matches ? `<a class="hero__poster" href="#/title/${encodeURIComponent(item.id)}" aria-label="${esc(displayName(item.name))}">
       <img src="${esc(cdnImg(hi(posterOf(item), "large"), 460, 80))}" alt="${esc(displayName(item.name))}" width="460" height="690" loading="eager" fetchpriority="high" decoding="async" />
-    </a>`;
+    </a>` : ""}`;
   content.setAttribute("data-enter", "1");
   const btn = content.querySelector("[data-hero]");
   if (btn) {
@@ -633,7 +654,7 @@ function spotlightSection(item) {
       <div class="wrap">
         <div class="spotlight__in" style="--img:url('${esc(cdnImg(hi(bg, "large"), 1440, 72))}')">
           <div class="spotlight__copy">
-            <span class="spotlight__kicker">Select ABYSS</span>
+            <span class="spotlight__kicker">Spotlight</span>
             <h2>${esc(displayName(item.name))}</h2>
             <p dir="auto">${esc(item.description || "Watch now on ABYSS.")}</p>
             <div class="spotlight__actions">
@@ -652,7 +673,7 @@ function sourcesBand() {
       <div class="wrap">
         <div class="sect__head">
           <h2 class="sect__title">Content sources <span class="sect__note">Sources</span></h2>
-          <a class="sect__more" href="#/sources">Full list ←</a>
+          <a class="sect__more" href="#/sources">Full list →</a>
         </div>
         <div class="srcgrid">
           ${[
@@ -693,7 +714,7 @@ async function viewHome() {
   } catch {}
 
   const rails = document.getElementById("homeRails");
-  rails.innerHTML = ["Trending worldwide", "Popular worldwide movies", "Global series", "Korean", "New movies"].map((t) => `
+  rails.innerHTML = ["Top 10", "Trending movies", "Popular series", "New Arabic movies"].map((t) => `
     <section class="sect"><div class="wrap">
       <div class="sect__head"><h2 class="sect__title">${t}</h2></div>
       ${skeletonRail()}
@@ -720,19 +741,6 @@ async function viewHome() {
       localStorage.setItem("abyss:hero", JSON.stringify(slim));
     } catch {}
   }
-
-  const [wTv, wTop, wKorean, wTurkish, latestMovies, latestSeries, anime, trending, akwam, cinemana] = await Promise.all([
-    getCatalog(pick("world_popular_tv", "series")),
-    getCatalog(pick("world_top_movies")),
-    getCatalog(pick("world_korean", "series")),
-    getCatalog(pick("world_turkish", "series")),
-    getCatalog(pick("arabic_latest_movies")),
-    getCatalog(pick("arabic_latest_series", "series")),
-    getCatalog(pick("src_anim3rb_series", "series")),
-    getCatalog(pick("arabic_trending_now")),
-    getCatalog(pick("src_akwam_movies")),
-    getCatalog(pick("src_cinemana_movies")),
-  ]);
 
   healSavedPosters().catch(() => {});
   const progress = Object.values(readProgress())
@@ -768,17 +776,8 @@ async function viewHome() {
   const listRail = savedList.length
     ? `<section class="sect">
         <div class="wrap">
-          <div class="sect__head"><h2 class="sect__title">My list <span class="sect__note">Saved</span></h2></div>
+          <div class="sect__head"><h2 class="sect__title">My list <span class="sect__note">Saved</span></h2><a class="sect__more" href="#/list">Open my list →</a></div>
           <div class="rail">${savedList.map((p) => card({ ...p, year: p.year })).join("")}</div>
-        </div>
-      </section>`
-    : "";
-
-  const topRail = wTop.length
-    ? `<section class="sect">
-        <div class="wrap">
-          <div class="sect__head"><h2 class="sect__title">Top 10 <span class="sect__note">This week</span></h2></div>
-          <div class="rail">${wTop.slice(0, 10).map((it, i) => card(it, { rank: i + 1 })).join("")}</div>
         </div>
       </section>`
     : "";
@@ -797,7 +796,7 @@ async function viewHome() {
           <div class="read-teaser">
             <a class="read-teaser__card" href="#/read?tab=novel"><span class="eyebrow">NOVELS</span><strong>Web novels, chapter by chapter</strong><small>NovelPhoenix · English</small></a>
             <a class="read-teaser__card" href="#/read?tab=manga"><span class="eyebrow">MANGA</span><strong>Manga, manhwa and manhua</strong><small>Manga Lek · MangaKakalot · MangaDex</small></a>
-            <a class="read-teaser__card" href="#/read?tab=classic"><span class="eyebrow">CLASSICS</span><strong>Public-domain literature</strong><small>Project Gutenberg · Shamela</small></a>
+            <a class="read-teaser__card" href="#/read?tab=comic"><span class="eyebrow">COMICS</span><strong>DC, Marvel & indie issues</strong><small>XOXO Comics · English</small></a>
           </div>
         </div>
       </section>`;
@@ -829,59 +828,214 @@ async function viewHome() {
       </section>`
     : "";
 
-  const spotItem = [...trending, ...latestMovies, ...wTop, ...latestSeries].find(
-    (it) => it && it.id !== hero?.id && it.background && (it.description || "").length > 50,
-  );
-  const spotBlock = spotItem ? spotlightSection(spotItem) : "";
-
   rails.innerHTML = [
-    listRail,
     continueRail,
-    readRail,
-    topRail,
+    listRail,
+    `<div id="homeTop"></div>`,
     recRail,
-    spotBlock,
-    railSection("Trending worldwide", "Global", wTrend.slice(0, 18), "#/browse/world"),
-    railSection("Popular worldwide movies", "Popular", wMovies.slice(0, 18), "#/browse/world"),
-    railSection("Global series", "Series", wTv.slice(0, 18), "#/browse/world"),
-    railSection("Korean", "Korea", wKorean.slice(0, 18), "#/browse/world"),
-    railSection("Turkish", "Türkiye", wTurkish.slice(0, 18), "#/browse/world"),
-    railSection("New Arabic movies", "Arabic", latestMovies.slice(0, 18), "#/browse/movie"),
-    railSection("New Arabic series", "Arabic", latestSeries.slice(0, 18), "#/browse/series"),
-    railSection("Anime", "Subtitled", anime.slice(0, 18), "#/browse/anime"),
-    railSection("Trending in Arabic", "Trending", trending.slice(0, 18), "#/browse/movie"),
-    railSection("Arabic movies", "Arabic", akwam.slice(0, 18), "#/browse/movie"),
+    `<div id="homeShelvesA"></div>`,
+    `<div id="homeSpot"></div>`,
+    `<div id="homeShelvesB"></div>`,
+    readRail,
     sourcesBand(),
   ].join("");
 
-  rails.querySelector(".spotlight [data-spot]")?.addEventListener("click", () => {
-    if (spotItem) stash(spotItem);
-  });
+  renderShelves(document.getElementById("homeTop"), ["top10"]);
+  const [firstShelves] = await Promise.all([
+    renderShelves(document.getElementById("homeShelvesA"), ["trendingMovies", "popularSeries", "arabicMovies", "arabicSeries"]),
+    renderShelves(document.getElementById("homeShelvesB"), ["animeNew", "ramadan", "korean", "turkishAr", "topMovies"]),
+  ]);
+
+  // One spotlight between the two groups: a title with real artwork and a synopsis.
+  const spotItem = [...wTrend, ...firstShelves.flat()].find(
+    (it) => it && it.id !== hero?.id && it.background && (it.description || "").length > 50,
+  );
+  const spotHost = document.getElementById("homeSpot");
+  if (spotHost && spotItem) {
+    spotHost.innerHTML = spotlightSection(spotItem);
+    spotHost.querySelector("[data-spot]")?.addEventListener("click", () => stash(spotItem));
+  }
+}
+
+/* ---------------------------------------------------------- shelves */
+
+/* Rows are grouped by what they are, not by which site they came from. One shelf
+   can merge several catalog rows; duplicates across sources are dropped. */
+const SHELVES = {
+  top10: { title: "Top 10", note: "This week", rows: [["world_trending", "movie"]], rank: true, limit: 10 },
+  trendingMovies: { title: "Trending movies", note: "This week", rows: [["world_trending", "movie"]], only: "Movie", more: "#/browse/movie" },
+  nowPlaying: { title: "In cinemas now", rows: [["world_now_playing", "movie"]] },
+  popularMovies: { title: "Popular movies", rows: [["world_popular_movies", "movie"]], more: "#/browse/movie?view=all" },
+  topMovies: { title: "Top rated movies", note: "All time", rows: [["world_top_movies", "movie"]], rank: true, limit: 20, more: "#/browse/movie?view=all&sort=rating" },
+  upcoming: { title: "Coming soon", rows: [["world_upcoming", "movie"]] },
+  indian: { title: "Indian cinema", rows: [["world_indian", "movie"]], more: "#/browse/movie?view=all&lang=hi" },
+  arabicCinema: { title: "Arabic cinema", note: "Festival & international", rows: [["world_arabic_intl", "movie"]] },
+  trendingSeries: { title: "Trending series", note: "This week", rows: [["world_trending", "movie"]], only: "Series", more: "#/browse/series" },
+  popularSeries: { title: "Popular series", rows: [["world_popular_tv", "series"]], more: "#/browse/series" },
+  airing: { title: "New episodes today", rows: [["world_airing_tv", "series"]] },
+  topSeries: { title: "Top rated series", note: "All time", rows: [["world_top_tv", "series"]], rank: true, limit: 20, more: "#/browse/series?view=all&sort=rating" },
+  korean: { title: "Korean drama", rows: [["world_korean", "series"]], more: "#/browse/series?view=all&lang=ko" },
+  turkish: { title: "Turkish drama", rows: [["world_turkish", "series"]], more: "#/browse/series?view=all&lang=tr" },
+  arabicMovies: {
+    title: "New Arabic movies", more: "#/browse/arabic?view=all", script: "arabic",
+    rows: [["arabic_latest_movies", "movie"], ["akwam_arabic_movies", "movie"], ["ako_arabic_movies", "movie"], ["src_aflaam_movies", "movie"], ["src_akwam_movies", "movie"], ["src_cinemana_movies", "movie"]],
+  },
+  subbedMovies: {
+    title: "New with Arabic subtitles", note: "International films", script: "latin",
+    rows: [["arabic_latest_movies", "movie"], ["src_aflaam_movies", "movie"], ["src_egybet_movies", "movie"], ["src_myseed_movies", "movie"], ["src_akwam_movies", "movie"]],
+  },
+  arabicSeries: {
+    title: "New Arabic series", more: "#/browse/arabic?view=all&type=series", script: "arabic",
+    rows: [["arabic_latest_series", "series"], ["akwam_arabic_series", "series"], ["ako_arabic_series", "series"], ["src_akwam_series", "series"], ["src_cinemana_series", "series"], ["src_aflaam_series", "series"]],
+  },
+  ramadan: {
+    title: "Ramadan & Gulf drama", more: "#/browse/arabic",
+    rows: [["alooy_arabic_ramadan", "series"], ["alooy_gulf_ramadan", "series"], ["ako_ramadan", "series"], ["src_shahidwbas_series", "series"]],
+  },
+  turkishAr: {
+    title: "Turkish series", note: "Arabic subtitles", more: "#/browse/arabic",
+    rows: [["src_3isk_series", "series"], ["src_krmzy_series", "series"], ["alooy_turkish_series", "series"], ["ako_turkish", "series"]],
+  },
+  asianAr: {
+    title: "Asian drama", note: "Arabic subtitles",
+    rows: [["src_aia2tv_series", "series"], ["src_qdrama_series", "series"], ["src_lodynet_series", "series"]],
+  },
+  arabicClassics: { title: "Arabic classics", note: "Golden age", rows: [["ako_classic_movies", "movie"]] },
+  animeNew: {
+    title: "New anime episodes", note: "Arabic subtitles", more: "#/browse/anime",
+    rows: [["src_anim3rb_series", "series"], ["src_witanime_series", "series"], ["src_anime4up_series", "series"], ["src_animephoenix_series", "series"], ["src_animerco_series", "series"], ["ako_anime", "series"]],
+  },
+  animeTrending: { title: "Trending anime", note: "Worldwide", rows: [["anilist_trending", "series"]] },
+  animePopular: { title: "Most popular anime", rows: [["anilist_popular", "series"]], more: "#/browse/anime?view=all" },
+  animeTop: { title: "Top rated anime", note: "All time", rows: [["anilist_top", "series"]], rank: true, limit: 20, more: "#/browse/anime?view=all&sort=rating" },
+  animeAction: { title: "Action anime", rows: [["anilist_action", "series"]], more: "#/browse/anime?view=all&genre=action" },
+  animeRomance: { title: "Romance anime", rows: [["anilist_romance", "series"]], more: "#/browse/anime?view=all&genre=romance" },
+  animeComedy: { title: "Comedy anime", rows: [["anilist_comedy", "series"]], more: "#/browse/anime?view=all&genre=comedy" },
+  animeFantasy: { title: "Fantasy anime", rows: [["anilist_fantasy", "series"]], more: "#/browse/anime?view=all&genre=fantasy" },
+  cartoons: {
+    title: "Arabic-dubbed cartoons", note: "Classics",
+    rows: [["krtoon_cartoon_network", "series"], ["krtoon_new_series", "series"], ["krtoon_classic_series", "series"], ["krtoon_classic_movies", "movie"]],
+  },
+};
+
+function dedupeKey(it) {
+  return `${cleanTitle(it).name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "")}|${kindOf(it)}`;
+}
+
+async function loadShelf(def) {
+  const lists = await Promise.all(def.rows.map(([id, type]) => getCatalog({ id, type })));
+  // Interleave sources so one site doesn't fill the whole shelf.
+  const merged = [];
+  const longest = Math.max(0, ...lists.map((l) => l.length));
+  for (let i = 0; i < longest; i++) for (const list of lists) if (list[i]) merged.push(list[i]);
+  const seen = new Set();
+  return merged.filter((it) => {
+    if (!it?.id || (def.only && kindOf(it) !== def.only)) return false;
+    // Arabic sites also post subtitled Hollywood films: split them by title script.
+    if (def.script === "arabic" && !ARABIC.test(displayName(it.name))) return false;
+    if (def.script === "latin" && ARABIC.test(displayName(it.name))) return false;
+    const k = dedupeKey(it);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  }).slice(0, def.limit || 24);
+}
+
+function shelfHtml(def, items) {
+  if (!items.length) return "";
+  return `
+    <section class="sect">
+      <div class="wrap">
+        <div class="sect__head">
+          <h2 class="sect__title">${esc(def.title)} ${def.note ? `<span class="sect__note">${esc(def.note)}</span>` : ""}</h2>
+          ${def.more ? `<a class="sect__more" href="${def.more}">See all →</a>` : ""}
+        </div>
+        <div class="rail">${items.map((it, i) => card(it, def.rank ? { rank: i + 1 } : {})).join("")}</div>
+      </div>
+    </section>`;
+}
+
+/* Paint skeletons for every shelf, then fill each as its rows arrive; empty shelves vanish. */
+function renderShelves(host, keys) {
+  host.innerHTML = keys.map((key, i) => {
+    const def = SHELVES[key];
+    return `<div data-shelf="${i}"><section class="sect"><div class="wrap"><div class="sect__head"><h2 class="sect__title">${esc(def.title)}</h2></div>${skeletonRail()}</div></section></div>`;
+  }).join("");
+  return Promise.all(keys.map(async (key, i) => {
+    const slot = host.querySelector(`[data-shelf="${i}"]`);
+    try {
+      const items = await loadShelf(SHELVES[key]);
+      items.forEach(remember);
+      if (slot) slot.outerHTML = shelfHtml(SHELVES[key], items);
+      return items;
+    } catch {
+      slot?.remove();
+      return [];
+    }
+  }));
 }
 
 /* ---------------------------------------------------------- browse */
 
 const GROUPS = {
-  world: { title: "Global", lead: "Movies and series from around the world, with rich metadata and subtitles." },
-  movie: { title: "Arabic movies", lead: "Arabic and international movies from Arabic sources." },
-  series: { title: "Arabic series", lead: "Arabic, Turkish and Asian series, with new episodes." },
-  anime: { title: "Anime", lead: "Subtitled anime from Anime3rb, Anime4Up, WitAnime and more." },
+  movie: {
+    title: "Movies", lead: "New releases, all-time favourites and films from every country.",
+    shelves: ["trendingMovies", "nowPlaying", "popularMovies", "topMovies", "upcoming", "indian", "arabicCinema"],
+  },
+  series: {
+    title: "Series", lead: "What everyone is watching, what airs today, and the best shows ever made.",
+    shelves: ["trendingSeries", "popularSeries", "airing", "topSeries", "korean", "turkish"],
+  },
+  arabic: {
+    title: "Arabic", lead: "Arabic films and series, Ramadan drama, and Turkish and Asian series with Arabic subtitles.",
+    shelves: ["arabicMovies", "arabicSeries", "ramadan", "turkishAr", "asianAr", "subbedMovies", "arabicClassics", "arabicCinema"],
+  },
+  anime: {
+    title: "Anime", lead: "New episodes with Arabic subtitles, worldwide charts, and the classics.",
+    shelves: ["animeNew", "animeTrending", "animePopular", "animeTop", "animeAction", "animeRomance", "animeComedy", "animeFantasy", "cartoons"],
+  },
 };
+
+const GENRE_CHIPS = [["", "All"], ["action", "Action"], ["comedy", "Comedy"], ["drama", "Drama"], ["romance", "Romance"], ["thriller", "Thriller"], ["crime", "Crime"], ["horror", "Horror"], ["sci-fi", "Sci-Fi"], ["fantasy", "Fantasy"], ["mystery", "Mystery"], ["adventure", "Adventure"], ["animation", "Animation"], ["family", "Family"], ["documentary", "Documentary"]];
 
 async function viewBrowse(group) {
   const meta = GROUPS[group] || GROUPS.movie;
   setPageMeta(meta.title, meta.lead);
-  const isWorld = group === "world";
+  const isArabic = group === "arabic";
   const showYear = group !== "anime";
-  const showLang = group !== "anime";
+  const showLang = group !== "anime" && !isArabic;
   const urlParams = new URLSearchParams((location.hash.split("?")[1] || ""));
   const lib = {
-    type: urlParams.get("type") || "",
+    type: isArabic ? (urlParams.get("type") === "series" ? "series" : "movie") : "",
     genre: urlParams.get("genre") || "",
     decade: urlParams.get("decade") || "",
-    lang: urlParams.get("lang") || "",
+    lang: isArabic ? "ar" : (urlParams.get("lang") || ""),
     sort: urlParams.get("sort") || "popular",
   };
+  // The Arabic page browses the movie or series library with Arabic as the language.
+  const libGroup = () => (isArabic ? lib.type : group);
+  const featured = !urlParams.get("view") && !urlParams.get("genre") && !urlParams.get("decade") && !urlParams.get("lang") && !urlParams.get("sort");
+  const genreChips = GENRE_CHIPS.map(([v, l]) => {
+    const on = !featured && lib.genre === v;
+    return `<a class="chip${on ? " is-on" : ""}" href="#/browse/${group}?view=all${v ? `&genre=${v}` : ""}${isArabic && lib.type === "series" ? "&type=series" : ""}" data-genre="${v}"${on ? ' aria-current="true"' : ""}>${l}</a>`;
+  }).join("");
+  const head = `
+      <header class="pagehead pagehead--hub">
+        <h1>${esc(meta.title)}</h1>
+        <p>${esc(meta.lead)}</p>
+      </header>
+      <nav class="hubtabs" aria-label="${esc(meta.title)} views">
+        <a href="#/browse/${group}"${featured ? ' aria-current="page"' : ""}>Featured</a>
+        <a href="#/browse/${group}?view=all"${featured ? "" : ' aria-current="page"'}>All titles</a>
+        <a href="#/surprise${group === "anime" ? "/anime" : ""}" class="hubtabs__aside">Surprise me</a>
+      </nav>
+      <div class="genrechips" role="list" aria-label="Genres">${genreChips}</div>`;
+
+  if (featured) {
+    app.innerHTML = `<div class="wrap">${head}</div><div id="hubShelves" class="hubshelves"></div>`;
+    await renderShelves(document.getElementById("hubShelves"), meta.shelves);
+    return;
+  }
   let page = 0;
   let loaded = 0;
   let queue = [];
@@ -889,22 +1043,19 @@ async function viewBrowse(group) {
   let finished = false;
   let loadToken = 0;
   const seen = new Set();
-  const filtered = () => !!(lib.type || lib.genre || lib.decade || lib.lang || lib.sort !== "popular");
+  const filtered = () => !!(lib.genre || lib.decade || (!isArabic && lib.lang) || lib.sort !== "popular");
 
   const options = (list, current = "") =>
     list.map(([value, label]) => `<option value="${value}"${value === current ? " selected" : ""}>${label}</option>`).join("");
 
   app.innerHTML = `
     <div class="wrap">
-      <header class="pagehead">
-        <h1>${esc(meta.title)}</h1>
-        <p>${esc(meta.lead)}</p>
-      </header>
+      ${head}
       <div class="librarybar">
         <div class="librarybar__row">
-          <label class="field"><span>Genre</span><select class="region" id="libGenre">
-            ${options([["", "All"], ["action", "Action"], ["drama", "Drama"], ["comedy", "Comedy"], ["horror", "Horror"], ["sci-fi", "Sci-Fi"], ["romance", "Romance"], ["animation", "Animation"], ["documentary", "Documentary"], ["family", "Family"], ["mystery", "Mystery"], ["adventure", "Adventure"], ["crime", "Crime"], ["thriller", "Thriller"], ["fantasy", "Fantasy"]], lib.genre)}
-          </select></label>
+          ${isArabic ? `<div class="librarybar__types" id="libTypes">
+            ${[["movie", "Movies"], ["series", "Series"]].map(([v, l]) => `<button class="chip${lib.type === v ? " is-on" : ""}" data-type="${v}" aria-pressed="${lib.type === v}" type="button">${l}</button>`).join("")}
+          </div>` : ""}
           ${showYear ? `<label class="field"><span>Decade</span><select class="region" id="libDecade">
             ${options([["", "All"], ["2026", "2026"], ["2020s", "2020s"], ["2010s", "2010s"], ["2000s", "2000s"], ["1990s", "1990s"], ["1980s", "1980s"]], lib.decade)}
           </select></label>` : ""}
@@ -915,11 +1066,7 @@ async function viewBrowse(group) {
             ${options([["popular", "Trending"], ["newest", "Latest"], ["rating", "Top rated"], ["az", "A–Z"]], lib.sort)}
           </select></label>
           <button class="btn btn--ghost btn--sm" id="libClear" hidden>Clear filters</button>
-          <span class="librarybar__hint">Filter library</span>
         </div>
-        ${isWorld ? `<div class="librarybar__types" id="libTypes">
-          ${[["", "All"], ["movie", "Movies"], ["series", "Series"]].map(([v, l]) => `<button class="chip${lib.type === v ? " is-on" : ""}" data-type="${v}" aria-pressed="${lib.type === v}">${l}</button>`).join("")}
-        </div>` : ""}
       </div>
       <div class="sect__head" style="margin-top:10px">
         <h2 class="sect__title" id="browseCount">…</h2>
@@ -937,8 +1084,11 @@ async function viewBrowse(group) {
 
   const syncUI = () => {
     if (clearBtn) clearBtn.hidden = !filtered();
-    const g = document.getElementById("libGenre");
-    if (g) g.value = lib.genre;
+    document.querySelectorAll(".genrechips .chip").forEach((c) => {
+      const on = c.dataset.genre === lib.genre;
+      c.classList.toggle("is-on", on);
+      if (on) c.setAttribute("aria-current", "true"); else c.removeAttribute("aria-current");
+    });
     const d = document.getElementById("libDecade");
     if (d) d.value = lib.decade;
     const l = document.getElementById("libLang");
@@ -956,7 +1106,7 @@ async function viewBrowse(group) {
     if (!slice.length) return false;
     loaded += slice.length;
     grid.insertAdjacentHTML("beforeend", slice.map(card).join(""));
-    count.textContent = filtered() ? `${loaded} ${loaded === 1 ? "result" : "results"}` : `${loaded} ${loaded === 1 ? "title" : "titles"}`;
+    count.textContent = `${loaded}${queue.length || !finished ? "+" : ""} ${loaded === 1 ? "title" : "titles"}`;
     if (queue.length) {
       hint.textContent = "Scroll or tap for more";
       moreBtn.style.display = "";
@@ -984,7 +1134,7 @@ async function viewBrowse(group) {
     const useLib = true;
     try {
       const url = useLib
-        ? `/api/library?group=${group}&page=${page + 1}&type=${encodeURIComponent(lib.type)}&genre=${encodeURIComponent(lib.genre)}&decade=${encodeURIComponent(lib.decade)}&lang=${encodeURIComponent(lib.lang)}&sort=${encodeURIComponent(lib.sort)}`
+        ? `/api/library?group=${libGroup()}&page=${page + 1}&type=${encodeURIComponent(lib.type)}&genre=${encodeURIComponent(lib.genre)}&decade=${encodeURIComponent(lib.decade)}&lang=${encodeURIComponent(lib.lang)}&sort=${encodeURIComponent(lib.sort)}`
         : `/api/browse?group=${group}&page=${page}`;
       const data = await api(url);
       if (token !== loadToken) return;
@@ -1007,9 +1157,10 @@ async function viewBrowse(group) {
           count.textContent = useLib ? "0 results" : "0 titles";
           hint.textContent = "";
           moreBtn.style.display = "none";
-          grid.innerHTML = `<div class="empty" style="grid-column:1/-1"><h2>No results with these filters</h2><p>Try a different category or node, or clear filters to view the full library.</p><button class="btn btn--ghost btn--sm" id="emptyClear">Clear filters</button></div>`;
+          grid.innerHTML = `<div class="empty" style="grid-column:1/-1"><h2>No titles match these filters</h2><p>Try another genre or decade, or clear the filters.</p><button class="btn btn--ghost btn--sm" id="emptyClear">Clear filters</button></div>`;
           document.getElementById("emptyClear")?.addEventListener("click", () => {
-            lib.type = lib.genre = lib.decade = lib.lang = "";
+            lib.genre = lib.decade = "";
+            if (!isArabic) lib.lang = "";
             lib.sort = "popular";
             syncUI();
             reload();
@@ -1047,11 +1198,13 @@ async function viewBrowse(group) {
     finished = false;
     seen.clear();
     syncUI();
-    const params = new URLSearchParams();
-    for (const key of ["type", "genre", "decade", "lang"]) if (lib[key]) params.set(key, lib[key]);
+    const params = new URLSearchParams({ view: "all" });
+    for (const key of ["genre", "decade"]) if (lib[key]) params.set(key, lib[key]);
+    if (!isArabic && lib.lang) params.set("lang", lib.lang);
+    if (isArabic && lib.type === "series") params.set("type", "series");
     if (lib.sort !== "popular") params.set("sort", lib.sort);
     try {
-      history.replaceState(null, "", `#/browse/${group}${params.toString() ? `?${params}` : ""}`);
+      history.replaceState(null, "", `#/browse/${group}?${params}`);
     } catch {}
     window.scrollTo({ top: 0, behavior: "smooth" });
     grid.innerHTML = Array.from({ length: 12 }, () => '<div class="sk sk--card" style="width:auto"></div>').join("");
@@ -1068,7 +1221,13 @@ async function viewBrowse(group) {
     const el = document.getElementById(id);
     if (el) el.addEventListener("change", () => { lib[key] = el.value; reload(); });
   };
-  bind("libGenre", "genre");
+  document.querySelectorAll(".genrechips .chip").forEach((chip) => {
+    chip.addEventListener("click", (e) => {
+      e.preventDefault();
+      lib.genre = chip.dataset.genre;
+      reload();
+    });
+  });
   bind("libDecade", "decade");
   bind("libLang", "lang");
   bind("libSort", "sort");
@@ -1076,7 +1235,8 @@ async function viewBrowse(group) {
     btn.addEventListener("click", () => { lib.type = btn.dataset.type; syncUI(); reload(); });
   });
   clearBtn?.addEventListener("click", () => {
-    lib.type = lib.genre = lib.decade = lib.lang = "";
+    lib.genre = lib.decade = "";
+    if (!isArabic) lib.lang = "";
     lib.sort = "popular";
     syncUI();
     reload();
@@ -1119,98 +1279,157 @@ async function viewSearch(q, smart = false, params = new URLSearchParams()) {
   if (searchInput) searchInput.value = query;
   setPageMeta(query ? `Search: ${query}` : "Search", query ? `Search results for ${query} in ABYSS` : "Search the catalog ABYSS");
   const filters = {
-    type: params.get("type") || "",
     year: params.get("year") || "",
     genre: params.get("genre") || "",
   };
-
-  const chip = (k, v, label) =>
-    `<button class="chip${filters[k] === v ? " is-on" : ""}" data-k="${k}" data-v="${v}" type="button" aria-pressed="${filters[k] === v}">${label}</button>`;
+  // Kind and sort are applied in the browser, so switching them is instant.
+  const state = {
+    kind: ["Movie", "Series", "Anime"].includes(params.get("kind")) ? params.get("kind") : "",
+    sort: ["new", "top", "az"].includes(params.get("sort")) ? params.get("sort") : "",
+  };
+  const opts = (list, cur) => list.map(([v, l]) => `<option value="${v}"${v === cur ? " selected" : ""}>${l}</option>`).join("");
 
   app.innerHTML = `
-    <div class="wrap">
-      <header class="pagehead">
-        <h1>${smart ? "Smart search" : "Search results"}</h1>
-        <p>${query ? `Results for “${esc(query)}”` : "Type a title at the top."}</p>
+    <div class="wrap searchpage">
+      <header class="pagehead pagehead--search">
+        <span class="eyebrow">${smart ? "Smart search" : "Search"}</span>
+        <h1 dir="auto">${query ? `“${esc(query)}”` : "Search"}</h1>
+        <p id="searchSummary">${query ? "Searching every catalog…" : "Type a title, an actor, or describe what you feel like watching."}</p>
       </header>
-      <div class="filters">
-        <div class="filters__row"><span class="filters__label">Type</span>
-          ${chip("type", "", "All")}${chip("type", "movie", "Movies")}${chip("type", "series", "Series")}
-        </div>
-        <div class="filters__row"><span class="filters__label">Year</span>
-          ${chip("year", "", "All")}${chip("year", "2026", "2026")}${chip("year", "2025", "2025")}${chip("year", "2020s", "2020s")}${chip("year", "2010s", "2010s")}
-        </div>
-        <div class="filters__row"><span class="filters__label">Genre</span>
-          ${chip("genre", "", "All")}${chip("genre", "action", "Action")}${chip("genre", "drama", "Drama")}${chip("genre", "comedy", "Comedy")}${chip("genre", "horror", "Horror")}${chip("genre", "sci-fi", "Sci-Fi")}
+      <div class="searchbar">
+        <div class="chips" id="kindTabs"></div>
+        <div class="searchbar__tools">
+          <label class="resultsbar__sort">Genre
+            <select id="sGenre" class="region">${opts([["", "Any"], ...GENRE_CHIPS.slice(1)], filters.genre)}</select>
+          </label>
+          <label class="resultsbar__sort">Year
+            <select id="sYear" class="region">${opts([["", "Any"], ["2026", "2026"], ["2025", "2025"], ["2020s", "2020s"], ["2010s", "2010s"], ["2000s", "2000s"], ["1990s", "1990s"]], filters.year)}</select>
+          </label>
+          <label class="resultsbar__sort">Sort
+            <select id="sSort" class="region">${opts([["", "Best match"], ["new", "Newest"], ["top", "Top rated"], ["az", "A–Z"]], state.sort)}</select>
+          </label>
         </div>
       </div>
       <div id="intents"></div>
-      <div id="searchBody">${skeletonRail(8)}</div>
+      <div id="searchBody"><div class="grid">${Array.from({ length: 12 }, () => '<div class="sk sk--card" style="width:auto"></div>').join("")}</div></div>
     </div>`;
 
-  app.querySelectorAll(".chip").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const key = btn.dataset.k;
-      const value = btn.dataset.v;
-      const next = { ...filters, [key]: filters[key] === value ? "" : value };
-      location.hash = searchHref(query, smart, next);
-    });
-  });
-
   const body = document.getElementById("searchBody");
+  const summary = document.getElementById("searchSummary");
+  const kindTabs = document.getElementById("kindTabs");
+  const href = (next = {}) => searchHref(query, smart, { ...filters, ...state, ...next });
+  for (const [id, key] of [["sGenre", "genre"], ["sYear", "year"]]) {
+    document.getElementById(id).addEventListener("change", (e) => { location.hash = href({ [key]: e.target.value }); });
+  }
+
   if (query.length < 2) {
+    document.querySelector(".searchbar").hidden = true;
     body.innerHTML = `<div class="empty"><h2>Type at least 2 characters</h2><p>Try the original or English title.</p></div>`;
     return;
   }
 
+  let items = [];
+  let people = [];
+  const yearOf = (it) => Number(String(cleanTitle(it).year || it.releaseInfo || "").slice(0, 4)) || 0;
+  const sorters = {
+    new: (a, b) => yearOf(b) - yearOf(a),
+    top: (a, b) => (num(b.rating) || 0) - (num(a.rating) || 0),
+    az: (a, b) => cleanTitle(a).name.localeCompare(cleanTitle(b).name),
+  };
+  const normal = (v) => String(v || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+
+  const topResult = (it) => {
+    const c = cleanTitle(it);
+    const rate = num(it.rating);
+    const meta = [kindOf(it), c.year, rate ? `★ ${rate.toFixed(1)}` : "", englishGenres(it.genres || []).slice(0, 2).join(", ")].filter(Boolean);
+    return `
+      <a class="topresult" href="#/title/${encodeURIComponent(it.id)}" data-card="${esc(it.id)}">
+        <span class="topresult__poster"><img src="${esc(posterSrc(it) || "/favicon.svg")}" alt="" loading="eager" decoding="async" /></span>
+        <span class="topresult__copy">
+          <span class="eyebrow">Top result</span>
+          <strong dir="auto">${esc(c.name)}</strong>
+          <span class="topresult__meta">${meta.map(esc).join(" · ")}</span>
+          ${it.description ? `<span class="topresult__desc" dir="auto">${esc(it.description)}</span>` : ""}
+          <span class="btn btn--sm">View details</span>
+        </span>
+      </a>`;
+  };
+
+  const paint = () => {
+    const counts = { "": items.length, Movie: 0, Series: 0, Anime: 0 };
+    items.forEach((it) => { counts[kindOf(it)] += 1; });
+    if (state.kind && !counts[state.kind]) state.kind = "";
+    kindTabs.innerHTML = [["", "All"], ["Movie", "Movies"], ["Series", "Series"], ["Anime", "Anime"]]
+      .filter(([k]) => !k || counts[k])
+      .map(([k, l]) => `<button class="chip${state.kind === k ? " is-on" : ""}" type="button" data-kind="${k}" aria-pressed="${state.kind === k}">${l} <span class="chip__n">${counts[k]}</span></button>`).join("");
+    kindTabs.querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => {
+      state.kind = b.dataset.kind;
+      try { history.replaceState(null, "", href()); } catch {}
+      paint();
+    }));
+
+    let shown = state.kind ? items.filter((it) => kindOf(it) === state.kind) : items;
+    if (state.sort) shown = [...shown].sort(sorters[state.sort]);
+    // A clear title match gets a feature card above the grid.
+    const q = normal(query);
+    const lead = !state.sort && shown[0] && [shown[0].name, shown[0].original, cleanTitle(shown[0]).name].some((n) => normal(n) === q || (q.length > 3 && normal(n).startsWith(q)))
+      ? shown[0] : null;
+    const rest = lead ? shown.slice(1) : shown;
+    summary.textContent = `${items.length} ${items.length === 1 ? "title" : "titles"}${people.length ? ` and ${people.length} ${people.length === 1 ? "person" : "people"}` : ""}${items.length >= 80 ? " · showing the best matches" : ""}`;
+    body.innerHTML = `${lead ? topResult(lead) : ""}${peopleRail(people)}${rest.length ? `<div class="grid">${rest.map(card).join("")}</div>` : ""}`;
+  };
+
+  document.getElementById("sSort").addEventListener("change", (e) => {
+    state.sort = e.target.value;
+    try { history.replaceState(null, "", href()); } catch {}
+    if (items.length) paint();
+  });
+
   try {
     const qs = new URLSearchParams({ q: query });
-    if (filters.type) qs.set("type", filters.type);
     if (filters.year) qs.set("year", filters.year);
     if (filters.genre) qs.set("genre", filters.genre);
 
-    // Smart mode takes a few seconds; show plain results immediately, then upgrade.
+    // Smart mode takes a few seconds: show plain results first, then upgrade.
     if (smart) {
       api(`/api/search?${qs}`).then((quick) => {
         if (body.dataset.smartDone) return;
         const quickItems = (quick.items || []).filter(kidSafe);
         if (!quickItems.length) return;
         quickItems.forEach(remember);
-        body.innerHTML = `<p class="hint" style="margin-bottom:12px">Early results — Ranked smartly…</p><div class="grid">${quickItems.map(card).join("")}</div>`;
+        items = quickItems;
+        people = quick.people || [];
+        paint();
+        summary.textContent += " · smart ranking still working…";
       }).catch(() => {});
     }
 
-    const data = smart
-      ? await api(`/api/smart-search?${qs}`)
-      : await api(`/api/search?${qs}`);
+    const data = smart ? await api(`/api/smart-search?${qs}`) : await api(`/api/search?${qs}`);
     body.dataset.smartDone = "1";
-
     if (smart) document.getElementById("intents").innerHTML = renderIntents(data);
 
-    const items = (data.items || []).filter(kidSafe);
+    items = (data.items || []).filter(kidSafe);
     items.forEach(remember);
-    const people = data.people || [];
-    const peopleHtml = peopleRail(people);
+    people = data.people || [];
     if (!items.length) {
-      const hasFilters = Boolean(filters.type || filters.year || filters.genre);
-      body.innerHTML = `${peopleHtml}
+      const hasFilters = Boolean(filters.year || filters.genre);
+      kindTabs.innerHTML = "";
+      summary.textContent = people.length ? "No titles, but we found people with that name." : "Nothing found.";
+      body.innerHTML = `${peopleRail(people)}
         <div class="empty">
-          <h2>${people.length ? "No titles — But we found a person" : `No results for «${esc(query)}»`}</h2>
-          <p>${hasFilters ? "Try Clear Filters or another form of the name." : "Try the original or English name, or browse by category."}</p>
+          <h2>${people.length ? "No titles match" : `No results for “${esc(query)}”`}</h2>
+          <p>${hasFilters ? "Clear the filters, or try another spelling of the name." : "Try the original or English name, an actor, or describe it with Smart search."}</p>
           <div class="empty__actions">
-            ${hasFilters ? `<button class="btn btn--ghost btn--sm" id="searchReset" type="button">Clear filters</button>` : ""}
-            <a class="btn btn--ghost btn--sm" href="#/browse/world">Browse global</a>
-            <a class="btn btn--ghost btn--sm" href="#/browse/anime">Explore anime</a>
+            ${hasFilters ? `<a class="btn btn--ghost btn--sm" href="${searchHref(query, smart, {})}">Clear filters</a>` : ""}
+            ${smart ? "" : `<a class="btn btn--ghost btn--sm" href="${searchHref(query, true, {})}">Try Smart search</a>`}
+            <a class="btn btn--ghost btn--sm" href="#/browse/movie">Browse movies</a>
           </div>
         </div>`;
-      document.getElementById("searchReset")?.addEventListener("click", () => {
-        location.hash = searchHref(query, smart, {});
-      });
       return;
     }
-    const countText = `${items.length} ${items.length === 1 ? "result" : "results"}${items.length >= 80 ? " · Top results" : ""}${people.length ? ` · ${people.length} ${people.length === 1 ? "person" : "people"}` : ""}`;
-    body.innerHTML = `${peopleHtml}<p class="hint" style="margin-bottom:12px">${countText}</p><div class="grid">${items.map(card).join("")}</div>`;
+    paint();
   } catch {
+    summary.textContent = "";
     body.innerHTML = `<div class="empty"><h2>Search failed</h2><p>Check the connection and try again.</p><button class="btn btn--ghost btn--sm" id="searchRetry" type="button" style="margin-top:12px">Try again</button></div>`;
     document.getElementById("searchRetry")?.addEventListener("click", () => route());
   }
@@ -1219,14 +1438,16 @@ async function viewSearch(q, smart = false, params = new URLSearchParams()) {
 function searchHref(q, smart, filters) {
   const p = new URLSearchParams({ q });
   if (smart) p.set("smart", "1");
-  for (const k of ["type", "year", "genre"]) if (filters[k]) p.set(k, filters[k]);
+  for (const k of ["kind", "year", "genre", "sort"]) if (filters[k]) p.set(k, filters[k]);
   return `#/search?${p.toString()}`;
 }
 
 function renderIntents(data) {
   const p = data.parsed || {};
   const chips = [];
-  if (p.type && p.type !== "any") chips.push(["Genre", p.type]);
+  (p.titles || []).slice(0, 3).forEach((t) => chips.push(["Title", t]));
+  if (p.person) chips.push(["Person", p.person]);
+  if (p.type && p.type !== "any") chips.push(["Type", p.type]);
   if (p.language) chips.push(["Language", p.language]);
   (p.genres || []).forEach((g) => chips.push(["Genre", g]));
   if (p.yearFrom) chips.push(["after", String(p.yearFrom)]);
@@ -1396,7 +1617,7 @@ async function initEpisodes(item) {
             </span>
             <span class="epcard__body">
               <b>${esc(ep.name || `Episode ${ep.number}`)}</b>
-              <small>${esc(ep.air || "")}${ep.runtime ? ` · ${ep.runtime}D` : ""}</small>
+              <small>${esc(ep.air || "")}${ep.runtime ? ` · ${ep.runtime} min` : ""}</small>
             </span>
           </button>`).join("")
         : `<p class="hint">No episodes available for this season.</p>`;
@@ -1580,7 +1801,7 @@ function renderWatch(d) {
   if (!html) { sec.hidden = true; return; }
   sec.hidden = false;
   box.innerHTML = html + (d.link
-    ? `<a class="sect__more" href="${esc(d.link)}" target="_blank" rel="noopener">Details on JustWatch ←</a>`
+    ? `<a class="sect__more" href="${esc(d.link)}" target="_blank" rel="noopener">Details on JustWatch →</a>`
     : "");
 }
 
@@ -1815,20 +2036,17 @@ async function viewWatch(id, params) {
   const hint = document.getElementById("srcHint");
   const box = document.getElementById("sources");
   let streams = [];
-  let embeds = [];
   let started = false;
 
   const qualityKey = `abyss:q:${id}`;
   const keyOf = (s) => `${s.provider}|${s.quality}|${s.type}`;
   const remembered = localStorage.getItem(qualityKey);
 
-  const PNAME = { egydead: "EgyDead", egybest: "EgyBest", anicli: "ani-cli Arabic", flixmomo: "FlixMomo", cimacloud: "CimaCloud", krtoon: "Classic Cartoons", cinemana: "Cinemana" };
-  const PRANK = { akwam: 0, aflaam: 1, flixmomo: 2 };
+  const PNAME = { egydead: "EgyDead", egybest: "EgyBest", anicli: "ani-cli Arabic" };
+  const PRANK = { egydead: 0, egybest: 1, anicli: 2 };
   let list = [];
-  let autoEmbed = false;
-  let userPicked = false;
 
-  const render = (autoplay = false, allowEmbed = false) => {
+  const render = (autoplay = false) => {
     if (!hint || !box) return;
 
     // Sort by quality, then by the Arabic-first provider order, then collapse
@@ -1859,18 +2077,9 @@ async function viewWatch(id, params) {
         })),
       });
     }
-    if (embeds.length) {
-      groups.push({
-        title: "Alternative players",
-        items: embeds.map((e, i) => ({ kind: "embed", i, label: e.name, sub: "iframe", subs: false })),
-      });
-    }
-
     if (!groups.length) return;
 
-    hint.textContent = embeds.length
-      ? `${list.length} ${list.length === 1 ? "direct link" : "direct links"} · ${embeds.length} in alternative players`
-      : `${list.length} ${list.length === 1 ? "direct link" : "direct links"}`;
+    hint.textContent = `${list.length} ${list.length === 1 ? "direct link" : "direct links"}`;
 
     // Preserve the current selection across progressive re-renders.
     const pressed = box.querySelector('.source[aria-pressed="true"]');
@@ -1894,15 +2103,8 @@ async function viewWatch(id, params) {
       box.querySelectorAll(".source").forEach((b) => b.setAttribute("aria-pressed", "false"));
       btn.setAttribute("aria-pressed", "true");
       const i = Number(btn.dataset.i);
-      if (fromUser) userPicked = true;
-      if (btn.dataset.kind === "embed") {
-        autoEmbed = !fromUser;
-        playEmbed(embeds[i]);
-      } else {
-        autoEmbed = false;
-        play(list[i]);
-        try { localStorage.setItem(qualityKey, keyOf(list[i])); } catch {}
-      }
+      play(list[i]);
+      try { localStorage.setItem(qualityKey, keyOf(list[i])); } catch {}
       started = true;
       if (fromUser) btn.scrollIntoView({ block: "nearest" });
     };
@@ -1911,33 +2113,16 @@ async function viewWatch(id, params) {
       btn.addEventListener("click", () => activate(btn));
     });
 
-    // If an embed was started automatically by the 9 s rescue, upgrade to a
-    // direct stream as soon as one arrives (unless the user picked the embed).
-    const currentBtn = box.querySelector('.source[aria-pressed="true"]');
-    if (currentBtn?.dataset.kind === "embed" && autoEmbed && !userPicked && list.length) {
-      const memIdx = list.findIndex((s) => keyOf(s) === remembered);
-      const directBtn = box.querySelector(`.source[data-kind="direct"][data-i="${memIdx >= 0 ? memIdx : 0}"]`);
-      if (directBtn && !stalled.has(directBtn.dataset.i)) {
-        activate(directBtn, false);
-        return;
-      }
-    }
-
     if (keep) {
       const same = box.querySelector(`.source[data-kind="${keep.split(":")[0]}"][data-i="${keep.split(":")[1]}"]`);
       if (same) { same.setAttribute("aria-pressed", "true"); return; }
     }
 
-    if (autoplay && !started) {
-      if (list.length) {
-        const memIdx = list.findIndex((s) => keyOf(s) === remembered);
-        const idx = memIdx >= 0 ? memIdx : 0;
-        const btn = box.querySelector(`.source[data-kind="direct"][data-i="${idx}"]`);
-        if (btn) activate(btn, false);
-      } else if (allowEmbed) {
-        const btn = box.querySelector('.source[data-kind="embed"]');
-        if (btn) activate(btn, false);
-      }
+    if (autoplay && !started && list.length) {
+      const memIdx = list.findIndex((s) => keyOf(s) === remembered);
+      const idx = memIdx >= 0 ? memIdx : 0;
+      const btn = box.querySelector(`.source[data-kind="direct"][data-i="${idx}"]`);
+      if (btn) activate(btn, false);
     }
   };
 
@@ -1950,27 +2135,11 @@ async function viewWatch(id, params) {
   document.getElementById("player")?.addEventListener("abyss:stall", () => {
     const buttons = [...box.querySelectorAll('.source[data-kind="direct"]')];
     const next = buttons.find((b) => b.getAttribute("aria-pressed") !== "true" && !stalled.has(b.dataset.i));
-    if (!next) {
-      // Every direct source failed — fall back to the first working embed.
-      const emb = box.querySelector('.source[data-kind="embed"]');
-      if (emb && !stalled.has("embed")) {
-        stalled.add("embed");
-        toast("Direct sources aren't responding — Opening an alternative player");
-        emb.click();
-      }
-      return;
-    }
+    if (!next) return;
     stalled.add(next.dataset.i);
     toast("Source is slow — Trying another source…");
     next.click();
   });
-
-  api(`/api/embeds?id=${encodeURIComponent(id)}&type=${encodeURIComponent(type)}&s=${encodeURIComponent(season || 1)}&e=${encodeURIComponent(episode || 1)}`)
-    .then((d) => {
-      embeds = d.embeds || [];
-      if (embeds.length) render(false);
-    })
-    .catch(() => {});
 
   // Progressive resolution: play the first working stream instead of waiting for all.
   const es = new EventSource(`/api/resolve/stream?${qs}`);
@@ -1986,7 +2155,7 @@ async function viewWatch(id, params) {
       .then((r) => {
         const seen = new Set(streams.map((s) => s.url));
         for (const s of r.streams || []) if (!seen.has(s.url)) { seen.add(s.url); streams.push(s); }
-        render(!started, false);
+        render(!started);
       })
       .catch(() => {});
   }, 9000);
@@ -2018,7 +2187,7 @@ async function viewWatch(id, params) {
         : "No stream for this film on EgyDead/EgyBest.";
       return;
     }
-    render(!started, !started);
+    render(!started);
   });
   es.onerror = () => {
     es.close();
@@ -2035,7 +2204,7 @@ async function viewWatch(id, params) {
       .then((r) => {
         const seen = new Set(streams.map((s) => s.url));
         for (const s of r.streams || []) if (!seen.has(s.url)) { seen.add(s.url); streams.push(s); }
-        render(!started, !started);
+        render(!started);
       })
       .catch(() => {});
   };
@@ -2574,13 +2743,6 @@ async function attachSubtitles(video) {
   } catch {}
 }
 
-function playEmbed(embed) {
-  const player = document.getElementById("player");
-  if (!player || !embed) return;
-  if (hls) { try { hls.destroy(); } catch {} hls = null; }
-  player.innerHTML = `<iframe src="${esc(embed.url)}" title="${esc(embed.name)}" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="origin" loading="eager"></iframe>`;
-}
-
 function failPlayback() {
   const player = document.getElementById("player");
   if (!player) return;
@@ -2619,7 +2781,7 @@ function openProfiles() {
       <form class="profile__new" id="profileNew">
         <input id="pName" placeholder="Profile name" maxlength="20" required />
         <select id="pAvatar" aria-label="Avatar"><option>🎬</option><option>👨‍👩‍👧‍👦</option><option>🧒</option><option>⭐</option><option>🌙</option></select>
-        <input id="pPin" placeholder="PIN (Optional)" inputmode="numeric" maxlength="4" />
+        <input id="pPin" placeholder="PIN (optional)" inputmode="numeric" maxlength="4" />
         <label class="profile__kids"><input type="checkbox" id="pKids" /> Family</label>
         <button class="btn btn--sm" type="submit">Add</button>
       </form>
@@ -2741,8 +2903,15 @@ function openSettings() {
       <div class="setting"><span>My list</span>
         <button class="btn btn--ghost btn--sm" id="clearList">Clear</button>
       </div>
+      <div class="setting"><span>Backup<small class="setting__hint">List, history, profiles and settings as one file</small></span>
+        <span class="setting__pair">
+          <button class="btn btn--ghost btn--sm" id="exportData" type="button">Export</button>
+          <label class="btn btn--ghost btn--sm" for="importData">Import</label>
+          <input id="importData" type="file" accept="application/json,.json" class="sr" />
+        </span>
+      </div>
       <div class="setting"><span>Pages</span>
-        <span class="settings-links"><a href="#/history">History</a> · <a href="#/calendar">Calendar</a> · <a href="#/sources">Sources</a></span>
+        <span class="settings-links"><a href="#/list">My list</a> · <a href="#/history">History</a> · <a href="#/calendar">Calendar</a> · <a href="#/sources">Sources</a></span>
       </div>
     </div>`;
 
@@ -2751,6 +2920,8 @@ function openSettings() {
   el.addEventListener("click", (e) => { if (e.target === el) close(); });
   el.querySelector(".modal__close").addEventListener("click", close);
 
+  el.querySelector("#exportData").addEventListener("click", exportData);
+  el.querySelector("#importData").addEventListener("change", (e) => importData(e.target.files?.[0]));
   el.querySelector("#setRegion").addEventListener("change", (e) => {
     localStorage.setItem("abyss:region", e.target.value);
     toast("Country updated");
@@ -2932,7 +3103,7 @@ function viewHistory() {
 
 function renderHistory(entries) {
   if (!entries.length) {
-    return `<div class="empty"><h2>History is empty</h2><p>Start watching for any title to appear here.</p><a class="btn" href="#/browse/world" style="margin-top:14px">Browse</a></div>`;
+    return `<div class="empty"><h2>History is empty</h2><p>Start watching for any title to appear here.</p><a class="btn" href="#/browse/movie" style="margin-top:14px">Browse</a></div>`;
   }
   return entries.map((p) => {
     const pct = p.d ? Math.min(100, Math.round(((p.t || 0) / p.d) * 100)) : 0;
@@ -3005,7 +3176,7 @@ function openPalette() {
   el.className = "modal";
   el.innerHTML = `
     <div class="modal__panel palette">
-      <input id="paletteInput" placeholder="Search or type a command… (Esc To close)" autocomplete="off" />
+      <input id="paletteInput" placeholder="Search or type a command… (Esc to close)" autocomplete="off" />
       <div class="palette__list" id="paletteList"></div>
     </div>`;
   document.body.appendChild(el);
@@ -3013,12 +3184,21 @@ function openPalette() {
   const input = el.querySelector("#paletteInput");
   const list = el.querySelector("#paletteList");
   const commands = [
-    { label: "Global", href: "#/browse/world" },
-    { label: "Arabic movies", href: "#/browse/movie" },
-    { label: "Arabic series", href: "#/browse/series" },
-    { label: "Anime", href: "#/browse/anime" },
-    { label: "Home / My list", href: "#/" },
-    { label: "Sources", href: "#/sources" },
+    { label: "Home", hint: "Go to", href: "#/" },
+    { label: "My list", hint: "Go to", href: "#/list" },
+    { label: "Surprise me", hint: "Random pick", href: "#/surprise" },
+    { label: "Surprise me with anime", hint: "Random pick", href: "#/surprise/anime" },
+    { label: "Movies", hint: "Browse", href: "#/browse/movie" },
+    { label: "Series", hint: "Browse", href: "#/browse/series" },
+    { label: "Arabic", hint: "Browse", href: "#/browse/arabic" },
+    { label: "Anime", hint: "Browse", href: "#/browse/anime" },
+    { label: "Read", hint: "Library", href: "#/read" },
+    { label: "Calendar", hint: "Go to", href: "#/calendar" },
+    { label: "Watch history", hint: "Go to", href: "#/history" },
+    { label: "Settings", hint: "Open", run: () => openSettings() },
+    { label: "Profiles", hint: "Open", run: () => openProfiles() },
+    { label: "Keyboard shortcuts", hint: "Open", run: () => openShortcuts() },
+    { label: "Sources", hint: "Go to", href: "#/sources" },
   ];
   let items = [];
   let idx = -1;
@@ -3026,11 +3206,11 @@ function openPalette() {
   const render = (rows) => {
     items = rows;
     idx = -1;
-    list.innerHTML = rows.map((r, i) => r.href
-      ? `<button class="suggest__row" data-i="${i}" type="button"><span><b>${esc(r.label)}</b></span></button>`
+    list.innerHTML = rows.map((r, i) => r.label
+      ? `<button class="suggest__row suggest__row--cmd" data-i="${i}" type="button"><span><b>${esc(r.label)}</b></span><small>${esc(r.hint || "")}</small></button>`
       : `<button class="suggest__row" data-i="${i}" type="button">
-           <img src="${esc(cdnImg(posterOf(r), 92, 60))}" alt="" loading="lazy" />
-           <span><b>${esc(r.name)}</b><small>${esc(r.year || "")}</small></span>
+           <i class="suggest__thumb"><img src="${esc(cdnImg(posterOf(r), 92, 60))}" alt="" loading="lazy" /></i>
+           <span><b dir="auto">${esc(displayName(r.name))}</b><small>${esc([kindOf(r), r.year].filter(Boolean).join(" · "))}</small></span>
          </button>`).join("");
     list.querySelectorAll(".suggest__row").forEach((b) => {
       b.addEventListener("click", () => choose(Number(b.dataset.i)));
@@ -3041,7 +3221,8 @@ function openPalette() {
     const it = items[i];
     if (!it) return;
     el.remove();
-    if (it.href) location.hash = it.href;
+    if (it.run) it.run();
+    else if (it.href) location.hash = it.href;
     else {
       stash(it);
       location.hash = `#/title/${encodeURIComponent(it.id)}`;
@@ -3054,13 +3235,20 @@ function openPalette() {
   input.addEventListener("input", () => {
     clearTimeout(timer);
     const q = input.value.trim();
-    if (q.length < 2) return render(commands);
+    const lower = q.toLowerCase();
+    const matched = commands.filter((c) => c.label.toLowerCase().includes(lower));
+    if (q.length < 2) return render(q ? matched : commands);
+    render(matched);
     timer = setTimeout(async () => {
       try {
-        const d = await api(`/api/search?q=${encodeURIComponent(q)}`);
-        render([...(d.items || []).slice(0, 8), ...commands.filter((c) => c.label.includes(q))]);
+        const d = await api(`/api/suggest?q=${encodeURIComponent(q)}`);
+        if (input.value.trim() !== q) return;
+        let titles = (d.items || []).filter(kidSafe);
+        // A command matched: only keep titles that really contain the text.
+        if (matched.length) titles = titles.filter((it) => `${it.name} ${it.original || ""}`.toLowerCase().includes(lower));
+        render([...matched, ...titles.slice(0, 8)]);
       } catch {}
-    }, 200);
+    }, 140);
   });
 
   input.addEventListener("keydown", (e) => {
@@ -3082,7 +3270,10 @@ function openPalette() {
     } else if (e.key === "Escape") {
       el.remove();
     }
-    list.querySelectorAll(".suggest__row").forEach((b, i) => b.classList.toggle("is-active", i === idx));
+    list.querySelectorAll(".suggest__row").forEach((b, i) => {
+      b.classList.toggle("is-active", i === idx);
+      if (i === idx) b.scrollIntoView({ block: "nearest" });
+    });
   });
 
   el.addEventListener("click", (e) => { if (e.target === el) el.remove(); });
@@ -3142,7 +3333,7 @@ async function viewParty(code) {
             <span class="engine" id="syncBadge"></span>
             <span class="engine" id="subBadge"></span>
           </div>
-          <h1 style="font-family:var(--display);font-size:clamp(1.2rem,2.4vw,1.8rem);margin:6px 0 0">${esc(p.title)}</h1>
+          <h1 class="party__title">${esc(p.title)}</h1>
         </div>
         <div class="watch__row">
           <button class="btn btn--ghost btn--sm" id="copyLink">Copy watch party link</button>
@@ -3163,7 +3354,7 @@ async function viewParty(code) {
             <button class="btn party__join" id="joinBtn" hidden>Tap to join playback</button>
           </div>
           <div class="watch__title">
-            <p>${p.season && p.episode ? `Season ${esc(p.season)} · Episode ${esc(p.episode)} · ` : ""}Playback is synced for everyone</p>
+            <p>${p.type === "series" && p.season && p.episode ? `Season ${esc(p.season)} · Episode ${esc(p.episode)} · ` : ""}Playback is synced for everyone</p>
           </div>
         </div>
 
@@ -3576,21 +3767,12 @@ async function viewSources() {
         <section class="sect sect--tight">
           <div class="sect__head"><h2 class="sect__title">${esc(group)}</h2></div>
           <div class="srcgrid">
-            ${list.map(([id, name, tag, href]) => href
-              ? `<a class="srcitem" ${id === "cenima" ? 'id="src-cenima"' : ""} href="${esc(href)}" target="_blank" rel="noopener"><b>${esc(name)}</b><span>${esc(tag)}</span></a>`
-              : `<div class="srcitem" ${id === "cenima" ? 'id="src-cenima"' : ""}><b>${esc(name)}</b><span>${esc(tag)}</span></div>`).join("")}
+            ${list.map(([, name, tag, href]) => href
+              ? `<a class="srcitem" href="${esc(href)}" target="_blank" rel="noopener"><b>${esc(name)}</b><span>${esc(tag)}</span></a>`
+              : `<div class="srcitem"><b>${esc(name)}</b><span>${esc(tag)}</span></div>`).join("")}
           </div>
         </section>`).join("")}
     </div>`;
-
-  api("/api/cenima/status")
-    .then((d) => {
-      const el = document.getElementById("src-cenima");
-      const tag = el?.querySelector("span");
-      if (!tag) return;
-      tag.textContent = d.available ? `Ready · v${d.version || "?"}` : "Not configured";
-    })
-    .catch(() => {});
 }
 
 async function viewAbout() {
@@ -3614,18 +3796,29 @@ async function viewAbout() {
 /* ---------------------------------------------------------- read hub */
 
 const READ_KEY = "abyss:reading";
-const READ_TABS = [["all", "Everything"], ["novel", "Novels"], ["manga", "Manga"], ["comic", "Comics"], ["classic", "Classics"]];
+const READ_TABS = [["all", "Everything"], ["novel", "Novels"], ["manga", "Manga"], ["comic", "Comics"]];
 const READ_SOURCES = [
   { id: "mangalek", kind: "manga", name: "Manga Lek", mark: "ML", lang: "ar", label: "The full Arabic library", blurb: "Arabic manga and manhwa with one of the deepest catalogs and complete chapter lists.", lists: [["popular", "Popular"], ["latest", "Latest"]] },
   { id: "weebcentral", kind: "manga", name: "WeebCentral", mark: "WC", lang: "en", label: "Manga, manhwa & manhua", blurb: "A massive English catalog with long chapter lists and long-strip pages.", lists: [["popular", "Popular"], ["latest", "Latest"]] },
   { id: "mangakakalot", kind: "manga", name: "MangaKakalot", mark: "MK", lang: "en", label: "120k+ titles", blurb: "Huge English catalog; browse the full A–Z index or search any title.", lists: [["all", "All titles"]] },
-  { id: "mangadex", kind: "manga", name: "MangaDex", mark: "MD", lang: "en", label: "Multilingual", blurb: "Manga, manhwa, manhua and comics from the largest open catalog.", lists: [["popular", "Popular"], ["latest", "Latest"], ["manga", "Manga"], ["manhwa", "Manhwa"], ["manhua", "Manhua"], ["comics", "Comics"]] },
+  { id: "mangakatana", kind: "manga", name: "MangaKatana", mark: "KT", lang: "en", label: "Big English library", blurb: "Deep English catalog with long complete chapter lists.", lists: [["popular", "Popular"], ["latest", "Latest"]] },
+  { id: "manganato", kind: "manga", name: "MangaNato", mark: "MN", lang: "en", label: "Huge catalogue", blurb: "Manganato mirror with a massive index and full chapters.", lists: [["popular", "Popular"], ["latest", "Latest"], ["all", "All titles"]] },
+  { id: "mangadex", kind: "manga", name: "MangaDex", mark: "MD", lang: "en", label: "Multilingual", blurb: "Manga, manhwa, manhua and comics from the largest open catalog.", lists: [["popular", "Popular"], ["latest", "Latest"]] },
   { id: "mangaswat", kind: "manga", name: "MangaSwat", mark: "MS", lang: "ar", label: "Arabic manhwa", blurb: "Arabic manhwa and manga with full page images.", lists: [["popular", "Popular"], ["latest", "Latest"]] },
   { id: "xoxocomics", kind: "comic", name: "XOXO Comics", mark: "XO", lang: "en", label: "DC · Marvel · indie", blurb: "Western comics, issues and full page readers.", lists: [["popular", "Popular"], ["latest", "Latest"], ["all", "All comics"]] },
+  { id: "novelphoenix", kind: "novel", name: "NovelPhoenix", mark: "NP", lang: "en", label: "Web novels A–Z", blurb: "English web novels with full chapter text, browsable start to finish.", lists: [["all", "All novels"]] },
+  { id: "novelfull", kind: "novel", name: "NovelFull", mark: "NF", lang: "en", label: "Web novels A–Z", blurb: "A deep English web-novel catalog — xianxia, fantasy and system stories with long chapter lists.", lists: [["popular", "Popular"], ["latest", "Latest"], ["completed", "Completed"]] },
+  { id: "readnovelfull", kind: "novel", name: "ReadNovelFull", mark: "RN", lang: "en", label: "Full chapter archives", blurb: "English web novels with complete chapter archives from chapter 1 to the latest release.", lists: [["popular", "Popular"], ["latest", "Latest"], ["hot", "Hot"], ["completed", "Completed"]] },
+  { id: "novgo", kind: "novel", name: "NOVGO", mark: "NG", lang: "en", label: "Web novels A–Z", blurb: "English web novels with fast chapter lists and full chapter text.", lists: [["popular", "Popular"], ["latest", "Latest"], ["completed", "Completed"]] },
+  { id: "freewebnovel", kind: "novel", name: "FreeWebNovel", mark: "FW", lang: "en", label: "Free web novels", blurb: "English web novels across fantasy, xianxia and system stories with full chapter text.", lists: [["popular", "Popular"], ["latest", "Latest"], ["completed", "Completed"]] },
 ];
 const readSourceMeta = (id) => READ_SOURCES.find((source) => source.id === id) || null;
 const READ_SOURCE_NAMES = {
   novelphoenix: "NovelPhoenix",
+  novelfull: "NovelFull",
+  readnovelfull: "ReadNovelFull",
+  novgo: "NOVGO",
+  freewebnovel: "FreeWebNovel",
   gutenberg: "Project Gutenberg",
   shamela: "Shamela",
 };
@@ -3653,7 +3846,7 @@ function readInitials(title) {
 function readCover(item) {
   const fallback = `<span class="read-card__fallback" aria-hidden="true" style="--h:${readHue(item.title)}">${esc(readInitials(item.title))}</span>`;
   if (!item.cover) return fallback;
-  return `${fallback}<img src="${readImage(item.cover, 342)}" alt="${esc(item.title || "")}" loading="lazy" decoding="async" onerror="this.remove()" />`;
+  return `${fallback}<img src="${readImage(item.cover, 342)}" alt="${esc(item.title || "")}" loading="lazy" decoding="async" />`;
 }
 
 const readerMemo = new Map();
@@ -3675,7 +3868,9 @@ async function readerCall(action, payload) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(45000),
+        // Browser-backed sources (Manga Lek, XOXO) can take a minute on a
+        // cold Cloudflare clearance; 45s aborted them mid-warm-up.
+        signal: AbortSignal.timeout(action === "info" || action === "content" ? 150000 : 90000),
       });
     } catch {
       throw new Error("The library is taking too long to respond. Check your connection and try again.");
@@ -3742,27 +3937,34 @@ function readShelfSkeleton(title, note, id) {
   </section>`;
 }
 
-function readSearchJob(kind, source, q, lang = "en") {
-  return readerCall("search", { kind, source, q, lang, page: 1 }).then((data) => (data.items || []).map((item) => ({
+function readSearchJob(kind, source, q, lang = "en", page = 1) {
+  return readerCall("search", { kind, source, q, lang, page }).then((data) => (data.items || []).map((item) => ({
     ...item, kind, source, lang: item.lang || lang,
   }))).catch(() => []);
 }
 
-async function readSearch(q, tab = "all") {
+async function readSearch(q, tab = "all", page = 1) {
   const jobs = [];
-  if (tab === "all" || tab === "novel") jobs.push(readSearchJob("novel", "novelphoenix", q, "en"));
-  if (tab === "all" || tab === "manga") {
-    jobs.push(readSearchJob("manga", "mangalek", q, "ar"));
-    jobs.push(readSearchJob("manga", "mangaswat", q, "ar"));
-    jobs.push(readSearchJob("manga", "mangakakalot", q, "en"));
-    jobs.push(readSearchJob("manga", "mangadex", q, "en"));
-    jobs.push(readSearchJob("manga", "weebcentral", q, "en"));
+  if (tab === "all" || tab === "novel") {
+    jobs.push(readSearchJob("novel", "novelphoenix", q, "en", page));
+    jobs.push(readSearchJob("novel", "novelfull", q, "en", page));
+    jobs.push(readSearchJob("novel", "readnovelfull", q, "en", page));
+    jobs.push(readSearchJob("novel", "novgo", q, "en", page));
+    jobs.push(readSearchJob("novel", "freewebnovel", q, "en", page));
   }
-  if (tab === "comic") jobs.push(readSearchJob("comic", "xoxocomics", q, "en"));
-  if (tab === "comic") jobs.push(readSearchJob("comic", "mangadex", q, "en"));
-  if (tab === "all" || tab === "classic") {
-    jobs.push(readSearchJob("classic", "gutenberg", q, "en"));
-    if (/[\u0600-\u06FF]/.test(q)) jobs.push(readSearchJob("classic", "shamela", q, "ar"));
+  if (tab === "all" || tab === "manga") {
+    jobs.push(readSearchJob("manga", "mangalek", q, "ar", page));
+    jobs.push(readSearchJob("manga", "mangaswat", q, "ar", page));
+    jobs.push(readSearchJob("manga", "mangakakalot", q, "en", page));
+    jobs.push(readSearchJob("manga", "mangakatana", q, "en", page));
+    jobs.push(readSearchJob("manga", "manganato", q, "en", page));
+    jobs.push(readSearchJob("manga", "mangadex", q, "en", page));
+    jobs.push(readSearchJob("manga", "weebcentral", q, "en", page));
+  }
+  // Comics belong in "Everything" too: searching "batman" used to find none.
+  if (tab === "all" || tab === "comic") {
+    jobs.push(readSearchJob("comic", "xoxocomics", q, "en", page));
+    jobs.push(readSearchJob("comic", "mangadex", q, "en", page));
   }
   const results = await Promise.all(jobs);
   const seen = new Set();
@@ -3780,14 +3982,42 @@ async function readSearch(q, tab = "all") {
     if (title.includes(needle)) return 2;
     return 3;
   };
-  return seenResults.sort((a, b) => rank(a) - rank(b) || (a.kind === "manga" ? -1 : 1));
+  // Exact/prefix matches first, then the shorter (closer) title, then A-Z.
+  // The old comparator `(a.kind === "manga" ? -1 : 1)` ignored `b` entirely
+  // and produced arbitrary ordering.
+  return seenResults.sort((a, b) =>
+    rank(a) - rank(b) ||
+    String(a.title || "").length - String(b.title || "").length ||
+    String(a.title || "").localeCompare(String(b.title || "")));
+}
+
+const READ_SOURCE_SECTIONS = [
+  { kind: "novel", title: "Novels" },
+  { kind: "manga", title: "Manga · Manhwa · Webtoons" },
+  { kind: "comic", title: "Comics" },
+];
+
+// Source picker: a quiet top bar under the hub header. Grouped by kind
+// (Novels / Manga·Manhwa·Webtoons / Comics); each source is one chip with a
+// small accent square, name and language. Shown on the hub and source pages.
+function readSourceBar(activeSource = "", tab = "all") {
+  const groups = READ_SOURCE_SECTIONS
+    .filter((section) => tab === "all" || section.kind === tab)
+    .map((section) => {
+      const sources = READ_SOURCES.filter((source) => source.kind === section.kind);
+      if (!sources.length) return "";
+      return `<span class="rsb__group"><span class="rsb__label">${esc(section.title)}</span>${sources.map((source) => `<a class="rsb__chip${source.id === activeSource ? " is-on" : ""}" data-source="${source.id}" href="#/read/browse?source=${source.id}&list=${source.lists[0][0]}" aria-label="Browse ${esc(source.name)}"><span class="rsb__dot" aria-hidden="true"></span>${esc(source.name)}<span class="rsb__lang">${source.lang.toUpperCase()}</span></a>`).join("")}</span>`;
+    })
+    .filter(Boolean)
+    .join('<span class="rsb__sep" aria-hidden="true"></span>');
+  return `<nav class="read-sourcebar" aria-label="Pick a source to browse">${groups}</nav>`;
 }
 
 async function viewRead(params = new URLSearchParams()) {
   const tab = READ_TABS.some(([id]) => id === params.get("tab")) ? params.get("tab") : "all";
   const q = (params.get("q") || "").trim();
   const shelf = Object.values(readShelf()).sort((a, b) => (b.at || 0) - (a.at || 0));
-  setPageMeta(q ? `Read: ${q}` : "Read", "Novels, manga, manhwa, comics and classics on ABYSS");
+  setPageMeta(q ? `Read: ${q}` : "Read", "Novels, manga, manhwa and comics on ABYSS");
   document.body.classList.remove("is-novels");
 
   app.innerHTML = `
@@ -3795,14 +4025,14 @@ async function viewRead(params = new URLSearchParams()) {
       <header class="pagehead read-head">
         <span class="eyebrow">ABYSS READS</span>
         <h1>${q ? `Results for “${esc(q)}”` : "Stories live beyond the screen."}</h1>
-        <p>${q ? "Search across novels, manga, manhwa, comics and public-domain classics." : "A native library for web novels, manga, manhwa, comics and classic literature — built into ABYSS."}</p>
+        <p>${q ? "Search across novels, manga, manhwa and comics." : "A native library for web novels, manga, manhwa and comics — built into ABYSS."}</p>
         <form class="read-search" id="readSearchForm" role="search">
           <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16.5 16.5 21 21" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
           <input id="readQ" name="q" value="${esc(q)}" placeholder="Search titles, authors, series…" autocomplete="off" />
           <button class="btn btn--sm" type="submit">Search</button>
         </form>
         <nav class="read-tabs" aria-label="Reading categories">${READ_TABS.map(([id, label]) => `<a href="#/read?tab=${id}${q ? `&q=${encodeURIComponent(q)}` : ""}" class="${tab === id ? "is-on" : ""}">${label}</a>`).join("")}</nav>
-        <p class="read-stats"><strong>${READ_SOURCES.length}</strong> sources <span aria-hidden="true">·</span> <strong>120k+</strong> manga titles <span aria-hidden="true">·</span> novels, comics & classics</p>
+        <p class="read-stats"><strong>${READ_SOURCES.length}</strong> sources <span aria-hidden="true">·</span> <strong>120k+</strong> manga titles <span aria-hidden="true">·</span> novels & comics</p>
       </header>
       <div id="readBody"><div class="read-loading"><span class="spinner"></span><p>Opening the library…</p></div></div>
     </div>`;
@@ -3816,37 +4046,43 @@ async function viewRead(params = new URLSearchParams()) {
   const body = document.getElementById("readBody");
   if (q) {
     body.innerHTML = `<div class="read-loading"><span class="spinner"></span><p>Searching every shelf…</p></div>`;
-    const items = await readSearch(q, tab);
-    body.innerHTML = items.length
-      ? `<p class="read-count">${items.length} ${items.length === 1 ? "title" : "titles"} found</p><div class="read-grid">${items.map(readCard).join("")}</div>`
-      : `<div class="empty"><h2>No stories found</h2><p>Try another spelling, an original title, or a different shelf.</p><button class="btn btn--ghost" onclick="document.getElementById('readQ').focus()">Search again</button></div>`;
+    let searchPage = 1;
+    let allItems = await readSearch(q, tab, searchPage);
+    const renderSearch = () => {
+      body.innerHTML = allItems.length
+        ? `<p class="read-count">${allItems.length} ${allItems.length === 1 ? "title" : "titles"} found</p><div class="read-grid">${allItems.map(readCard).join("")}</div>
+           <nav class="read-pager"><span></span><button class="btn btn--ghost btn--sm" type="button" id="readMoreBtn">Load more results</button><span></span></nav>`
+        : `<div class="empty"><h2>No stories found</h2><p>Try another spelling, an original title, or a different shelf.</p><button class="btn btn--ghost" type="button" data-action="focus" data-target="readQ">Search again</button></div>`;
+      const more = document.getElementById("readMoreBtn");
+      if (more) more.addEventListener("click", async () => {
+        more.disabled = true;
+        more.textContent = "Searching…";
+        searchPage += 1;
+        const next = await readSearch(q, tab, searchPage);
+        const known = new Set(allItems.map((item) => `${item.kind}:${item.source}:${item.id}`));
+        const fresh = next.filter((item) => !known.has(`${item.kind}:${item.source}:${item.id}`));
+        if (!fresh.length) { more.textContent = "No more results"; return; }
+        allItems = [...allItems, ...fresh];
+        renderSearch();
+      });
+    };
+    renderSearch();
     return;
   }
 
-  const sourceCards = `<section class="sect read-sources">
-    <div class="sect__head"><h2 class="sect__title">Browse the library <span class="sect__note">Sources</span></h2></div>
-    <div class="read-source-grid">${READ_SOURCES.map((source) => `
-      <a class="read-source" data-source="${source.id}" href="#/read/browse?source=${source.id}&list=${source.lists[0][0]}" aria-label="Browse ${esc(source.name)} catalog">
-        <span class="read-source__top"><span class="read-source__brand"><span class="read-source__mark" aria-hidden="true">${esc(source.mark || readInitials(source.name))}</span><span class="read-source__name">${esc(source.name)}</span></span><span class="read-source__lang">${source.lang.toUpperCase()}</span></span>
-        <strong>${esc(source.label)}</strong>
-        <small>${esc(source.blurb)}</small>
-        <span class="read-source__go">Browse ${source.lists[0][1].toLowerCase()} →</span>
-      </a>`).join("")}</div>
-  </section>`;
-
   const continueItems = shelf.map((entry) => ({ ...entry, kind: entry.kind || "novel" }));
   const continueSection = continueItems.length ? readShelfSection("Continue reading", "Your shelf", continueItems) : "";
-  body.innerHTML = continueSection + sourceCards + `<div id="readShelves"></div>`;
+  body.innerHTML = `${readSourceBar("", tab)}${continueSection}<div id="readShelves"></div>`;
 
   const shelfJobs = [
-    { title: "Manga to binge", note: "One Piece · English", job: readSearchJob("manga", "mangakakalot", "one piece", "en") },
-    { title: "The Arabic library", note: "Manga Lek · العربية", job: readSearchJob("manga", "mangalek", "solo", "ar") },
-    { title: "Arabic manhwa", note: "MangaSwat · العربية", job: readSearchJob("manga", "mangaswat", "solo", "ar") },
-    { title: "Comics", note: "XOXO Comics · DC & Marvel", job: readSearchJob("comic", "xoxocomics", "batman", "en") },
-    { title: "Web novels", note: "NovelPhoenix", job: readSearchJob("novel", "novelphoenix", "shadow", "en") },
-    { title: "Classics, free forever", note: "Project Gutenberg", job: readSearchJob("classic", "gutenberg", "christmas carol", "en") },
-    { title: "من التراث العربي", note: "المكتبة الشاملة", job: readSearchJob("classic", "shamela", "كليلة", "ar") },
-  ];
+    { kind: "manga", title: "Manga to binge", note: "One Piece · English", job: readSearchJob("manga", "mangakakalot", "one piece", "en") },
+    { kind: "manga", title: "More English manga", note: "MangaKatana & MangaNato", job: Promise.all([readSearchJob("manga", "mangakatana", "one piece", "en"), readSearchJob("manga", "manganato", "one piece", "en")]).then((groups) => groups.flat()) },
+    { kind: "manga", title: "The Arabic library", note: "Manga Lek · العربية", job: readSearchJob("manga", "mangalek", "solo", "ar") },
+    { kind: "manga", title: "Arabic manhwa", note: "MangaSwat · العربية", job: readSearchJob("manga", "mangaswat", "solo", "ar") },
+    { kind: "comic", title: "Comics", note: "XOXO Comics · DC & Marvel", job: readSearchJob("comic", "xoxocomics", "batman", "en") },
+    { kind: "novel", title: "Web novels", note: "NovelPhoenix & NovelFull", job: Promise.all([readSearchJob("novel", "novelphoenix", "shadow", "en"), readSearchJob("novel", "novelfull", "shadow", "en")]).then((groups) => groups.flat()) },
+    { kind: "novel", title: "More web novels", note: "ReadNovelFull · NOVGO · FreeWebNovel", job: Promise.all([readSearchJob("novel", "readnovelfull", "shadow", "en"), readSearchJob("novel", "novgo", "shadow", "en"), readSearchJob("novel", "freewebnovel", "shadow", "en")]).then((groups) => groups.flat()) },
+  ].filter((definition) => tab === "all" || definition.kind === tab);
   const shelvesHost = document.getElementById("readShelves");
   shelfJobs.forEach((definition, index) => {
     const slotId = `readShelfSlot${index}`;
@@ -3866,16 +4102,8 @@ async function viewReadBrowse(params) {
   if (!meta) { location.hash = "#/read"; return; }
   const list = meta.lists.some(([id]) => id === params.get("list")) ? params.get("list") : meta.lists[0][0];
   const page = Math.max(1, Number(params.get("page") || 1) || 1);
-  setPageMeta(`${meta.name} catalog`, meta.blurb);
-  app.innerHTML = `<div class="wrap read-hub"><div class="read-loading"><span class="spinner"></span><p>Loading ${esc(meta.name)}…</p></div></div>`;
-  let data;
-  try {
-    data = await readerCall("catalog", { kind: meta.kind, source, list, page, lang: meta.lang });
-  } catch (error) {
-    app.innerHTML = `<div class="wrap"><div class="empty"><h2>Couldn't load this catalog</h2><p>${esc(error.message)}</p><a class="btn btn--ghost" href="#/read">Back to Read</a></div></div>`;
-    return;
-  }
-  const items = (data.items || []).map((item) => ({ ...item, kind: meta.kind, source, lang: item.lang || meta.lang }));
+  const q = (params.get("q") || "").trim();
+  setPageMeta(q ? `${meta.name}: ${q}` : `${meta.name} catalog`, meta.blurb);
   const base = `#/read/browse?source=${source}&list=${list}`;
   app.innerHTML = `<div class="wrap read-hub">
     <header class="pagehead read-head">
@@ -3883,15 +4111,64 @@ async function viewReadBrowse(params) {
       <span class="eyebrow">${esc(meta.lang.toUpperCase())} · ${esc(meta.kind.toUpperCase())}</span>
       <h1>${esc(meta.name)}</h1>
       <p>${esc(meta.blurb)}</p>
-      <nav class="read-tabs" aria-label="${esc(meta.name)} lists">${meta.lists.map(([id, label]) => `<a href="#/read/browse?source=${source}&list=${id}" class="${list === id ? "is-on" : ""}">${label}</a>`).join("")}</nav>
+      <form class="read-search" id="sourceSearchForm" role="search">
+        <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16.5 16.5 21 21" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <input id="sourceQ" name="q" value="${esc(q)}" placeholder="Search in ${esc(meta.name)}…" autocomplete="off" />
+        <button class="btn btn--sm" type="submit">Search</button>
+        ${q ? `<a class="btn btn--ghost btn--sm" href="${base}">Clear</a>` : ""}
+      </form>
+      <nav class="read-tabs" aria-label="${esc(meta.name)} lists">${meta.lists.map(([id, label]) => `<a href="#/read/browse?source=${source}&list=${id}${q ? `&q=${encodeURIComponent(q)}` : ""}" class="${list === id ? "is-on" : ""}">${label}</a>`).join("")}</nav>
     </header>
+    ${readSourceBar(source)}
+    <div id="sourceBody"><div class="read-loading"><span class="spinner"></span><p>${q ? `Searching ${esc(meta.name)}…` : `Loading ${esc(meta.name)}…`}</p></div></div>
+  </div>`;
+  document.getElementById("sourceSearchForm").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const value = document.getElementById("sourceQ").value.trim();
+    location.hash = value ? `#/read/browse?source=${source}&list=${list}&q=${encodeURIComponent(value)}` : base;
+  });
+  const host = document.getElementById("sourceBody");
+
+  if (q) {
+    let searchPage = 1;
+    let allItems = await readSearchJob(meta.kind, source, q, meta.lang, searchPage);
+    const renderSearch = () => {
+      host.innerHTML = allItems.length
+        ? `<p class="read-count">${allItems.length} ${allItems.length === 1 ? "title" : "titles"} in ${esc(meta.name)} for “${esc(q)}”</p><div class="read-grid">${allItems.map(readCard).join("")}</div>
+           <nav class="read-pager"><span></span><button class="btn btn--ghost btn--sm" type="button" id="sourceMoreBtn">Load more results</button><span></span></nav>`
+        : `<div class="empty"><h2>Nothing in ${esc(meta.name)} matches “${esc(q)}”</h2><p>Try another spelling, or search every source at once.</p><a class="btn btn--ghost" href="#/read?tab=${meta.kind}&q=${encodeURIComponent(q)}">Search all sources</a></div>`;
+      const more = document.getElementById("sourceMoreBtn");
+      if (more) more.addEventListener("click", async () => {
+        more.disabled = true;
+        more.textContent = "Searching…";
+        searchPage += 1;
+        const next = await readSearchJob(meta.kind, source, q, meta.lang, searchPage);
+        const known = new Set(allItems.map((item) => `${item.kind}:${item.source}:${item.id}`));
+        const fresh = next.filter((item) => !known.has(`${item.kind}:${item.source}:${item.id}`));
+        if (!fresh.length) { more.textContent = "No more results"; return; }
+        allItems = [...allItems, ...fresh];
+        renderSearch();
+      });
+    };
+    renderSearch();
+    return;
+  }
+
+  let data;
+  try {
+    data = await readerCall("catalog", { kind: meta.kind, source, list, page, lang: meta.lang });
+  } catch (error) {
+    host.innerHTML = `<div class="empty"><h2>Couldn't load this catalog</h2><p>${esc(error.message)}</p><a class="btn btn--ghost" href="#/read">Back to Read</a></div>`;
+    return;
+  }
+  const items = (data.items || []).map((item) => ({ ...item, kind: meta.kind, source, lang: item.lang || meta.lang }));
+  host.innerHTML = `
     ${items.length ? `<p class="read-count">Page ${page} · ${items.length} titles</p><div class="read-grid">${items.map(readCard).join("")}</div>` : `<div class="empty"><h2>No titles on this page</h2><p>Try another list or go back a page.</p></div>`}
     <nav class="read-pager" aria-label="Catalog pages">
       ${page > 1 ? `<a class="btn btn--ghost btn--sm" href="${base}&page=${page - 1}">← Previous</a>` : "<span></span>"}
       <span>Page ${page}</span>
       ${data.hasMore && items.length ? `<a class="btn btn--sm" href="${base}&page=${page + 1}">Next →</a>` : "<span></span>"}
-    </nav>
-  </div>`;
+    </nav>`;
 }
 
 async function viewReadDetail(params) {
@@ -3908,23 +4185,25 @@ async function viewReadDetail(params) {
     app.innerHTML = `<div class="wrap"><div class="empty"><h2>Couldn't open this title</h2><p>${esc(error.message)}</p><a class="btn btn--ghost" href="#/read">Back to Read</a></div></div>`;
     return;
   }
-  const chapters = info.chapters || [];
+  let chapters = info.chapters || [];
   const partial = Boolean(info.partial);
   const first = chapters[0];
   const saved = readShelf()[readProgressKey({ kind: info.kind, source, id: info.id })];
-  const continueChapter = saved?.chapter && chapters.some((c) => String(c.id) === String(saved.chapter)) ? saved.chapter : first?.id;
+  const savedInList = saved?.chapter && chapters.some((c) => String(c.id) === String(saved.chapter));
+  const savedBeyondList = saved?.chapter && info.chapterPages > 1 && /^\d+$/.test(String(saved.chapter)) && Number(saved.chapter) <= Number(info.chapterCount || 0);
+  const continueChapter = savedInList || savedBeyondList ? saved.chapter : first?.id;
   const label = info.kind === "manga" || info.kind === "comic" ? "Manga" : info.kind === "classic" ? "Classic" : "Novel";
   const readerPart = info.kind === "manga" || info.kind === "comic" ? "view" : "chapter";
   const readLink = (chapter) => `#/read/${readerPart}?kind=${encodeURIComponent(info.kind)}&source=${encodeURIComponent(source)}&id=${encodeURIComponent(info.id)}&chapter=${encodeURIComponent(chapter)}`;
   const startChapter = chapters.find((c) => String(c.id) === String(continueChapter)) || first;
-  const startExternal = Boolean(startChapter?.external);
+  const startExternal = source !== "mangalek" && Boolean(startChapter?.external);
   const startHref = startExternal ? startChapter.external : readLink(continueChapter);
   setPageMeta(info.title, info.description || `${info.title} on ABYSS`);
   app.innerHTML = `
     <article class="read-detail">
       <div class="read-detail__bg" style="--img:url('${esc(readImage(info.cover, 720))}')"></div>
       <div class="wrap read-detail__in">
-        <div class="read-detail__cover"><span class="read-detail__fallback">${esc(readInitials(info.title))}</span>${info.cover ? `<img src="${readImage(info.cover, 420)}" alt="${esc(info.title)}" onerror="this.remove()" />` : ""}</div>
+        <div class="read-detail__cover"><span class="read-detail__fallback">${esc(readInitials(info.title))}</span>${info.cover ? `<img src="${readImage(info.cover, 420)}" alt="${esc(info.title)}" />` : ""}</div>
         <div class="read-detail__copy">
           <span class="eyebrow">${esc(label)} · ${esc(readSourceName(source))}</span>
           <h1 dir="auto">${esc(info.title)}</h1>
@@ -3949,16 +4228,40 @@ async function viewReadDetail(params) {
         <div><span class="eyebrow">CHAPTERS</span><h2>${chapters.length ? (partial ? "Latest chapters" : readCount(info.chapterCount || chapters.length, "chapter", "chapters")) : "No chapters yet"}</h2></div>
         <input id="chapterFilter" placeholder="Filter chapters…" aria-label="Filter chapters" />
       </div>
-      <div class="chapter-list-read" id="chapterList">${chapters.map((chapter) => {
-        const href = chapter.external || readLink(chapter.id);
-        const external = Boolean(chapter.external);
-        return `<a href="${esc(href)}"${external ? ' target="_blank" rel="noopener"' : ""} data-title="${esc(String(chapter.title || chapter.number).toLowerCase())}">
+      <div class="chapter-list-read" id="chapterList">${chapters.map((chapter) => chapterRowHtml(chapter)).join("")}</div>
+      ${chapters.length === 0 ? `<div class="empty"><h2>No chapters available</h2><p>Try another source or open the original page.</p></div>` : ""}
+      ${info.chapterPages > 1 ? `<nav class="read-pager"><span></span><button class="btn btn--ghost btn--sm" type="button" id="moreChaptersBtn">Load more chapters</button><span></span></nav>` : ""}
+    </section>`;
+  function chapterRowHtml(chapter) {
+    const external = source !== "mangalek" && Boolean(chapter.external);
+    const href = external ? chapter.external : readLink(chapter.id);
+    return `<a href="${esc(href)}"${external ? ' target="_blank" rel="noopener"' : ""} data-title="${esc(String(chapter.title || chapter.number).toLowerCase())}">
         <span class="chapter-list-read__num">${esc(String(chapter.number ?? ""))}</span>
         <span dir="auto">${esc(chapter.title || `Chapter ${chapter.number}`)}${external ? " ↗" : ""}</span>
         ${saved?.chapter && String(saved.chapter) === String(chapter.id) ? '<small class="is-reading">Reading</small>' : ""}
-      </a>`; }).join("")}</div>
-      ${chapters.length === 0 ? `<div class="empty"><h2>No chapters available</h2><p>Try another source or open the original page.</p></div>` : ""}
-    </section>`;
+      </a>`;
+  }
+  // NovelPhoenix info returns one chapter page (100); fetch the rest on demand
+  // so long novels (1000+ chapters) are fully browsable, not truncated.
+  const moreChaptersBtn = document.getElementById("moreChaptersBtn");
+  if (moreChaptersBtn) {
+    let nextChapterPage = (info.chapterPage || 1) + 1;
+    moreChaptersBtn.addEventListener("click", async () => {
+      moreChaptersBtn.disabled = true;
+      moreChaptersBtn.textContent = "Loading chapters…";
+      try {
+        const lang = params.get("lang") || (source === "shamela" || source === "mangaswat" || source === "mangalek" ? "ar" : "en");
+        const data = await readerCall("chapters", { kind: info.kind, source, id: info.id, page: nextChapterPage, lang });
+        const fresh = (data.chapters || []).filter((c) => !chapters.some((row) => String(row.id) === String(c.id)));
+        chapters = [...chapters, ...fresh];
+        document.getElementById("chapterList")?.insertAdjacentHTML("beforeend", fresh.map((chapter) => chapterRowHtml(chapter)).join(""));
+        nextChapterPage += 1;
+        if (nextChapterPage > (info.chapterPages || 1) || !fresh.length) { moreChaptersBtn.remove(); return; }
+        moreChaptersBtn.textContent = `Load more chapters (${chapters.length} of ${info.chapterCount || "…"})`;
+      } catch { moreChaptersBtn.textContent = "Couldn't load — try again"; }
+      moreChaptersBtn.disabled = false;
+    });
+  }
   const filter = document.getElementById("chapterFilter");
   filter?.addEventListener("input", () => {
     const value = filter.value.trim().toLowerCase();
@@ -4019,7 +4322,7 @@ function readChapterHtml(content) {
   return readChapterBlocks(content).map(readBlockHtml).join("");
 }
 
-function wireChapterTranslation({ content, id, chapter, displayTitle }) {
+function wireChapterTranslation({ content, source, id, chapter, displayTitle }) {
   const tools = document.getElementById("readerTools");
   const viewHost = document.getElementById("chapterView");
   const heading = document.querySelector(".reader-body h1");
@@ -4074,7 +4377,7 @@ function wireChapterTranslation({ content, id, chapter, displayTitle }) {
     tools.setAttribute("aria-busy", String(value));
   };
 
-  const cacheKey = `abyss:tr:v2:${id}:${chapter}:ar`;
+  const cacheKey = `abyss:tr:v3:${source}:${id}:${chapter}:ar`;
   const readCache = () => {
     try {
       const value = JSON.parse(localStorage.getItem(cacheKey) || "null");
@@ -4137,7 +4440,7 @@ function wireChapterTranslation({ content, id, chapter, displayTitle }) {
     setBusy(true);
     setStatus(force && translation ? "جارٍ تحديث الترجمة…" : "جارٍ ترجمة الفصل… قد يستغرق دقيقة أو أكثر.");
     try {
-      const data = await readerCall("translate", { kind: "novel", source: "novelphoenix", id, chapter, force });
+      const data = await readerCall("translate", { kind: "novel", source, id, chapter, force });
       if (data.status === "complete" && data.translation) {
         applyTranslation(data.translation, Boolean(data.cached));
         return;
@@ -4168,6 +4471,133 @@ function wireChapterTranslation({ content, id, chapter, displayTitle }) {
   });
 }
 
+function wireMangaTranslation({ kind, source, id, chapter }) {
+  const btn = document.getElementById("mangaTrBtn");
+  const redo = document.getElementById("mangaTrRedo");
+  const orig = document.getElementById("mangaTrOrig");
+  const status = document.getElementById("mangaTrStatus");
+  if (!btn || !status) return;
+  let showingOriginal = false;
+  status.lang = "ar";
+  let busy = false;
+  let applied = false;
+
+  const setStatus = (text, isError = false) => {
+    status.textContent = text || "";
+    status.classList.toggle("is-error", Boolean(isError));
+  };
+  const setBusy = (value) => {
+    busy = value;
+    btn.disabled = value;
+    if (redo) redo.disabled = value;
+  };
+
+  const cacheKey = `abyss:mtr:v6:${kind}:${source}:${id}:${chapter}`;
+  const readCache = () => {
+    try {
+      const value = JSON.parse(localStorage.getItem(cacheKey) || "null");
+      return value && Array.isArray(value.pages) && value.trVersion === "ar-manga-v6" && String(value.letterVersion || "").startsWith("bubble-v4") ? value : null;
+    } catch { return null; }
+  };
+  const saveCache = (record) => {
+    try { localStorage.setItem(cacheKey, JSON.stringify(record)); } catch {}
+  };
+
+  const apply = (record) => {
+    const lettered = Boolean(record.letterKey) && String(record.letterVersion || "").startsWith("bubble-v4");
+    let shown = 0;
+    document.querySelectorAll(".manga-page img").forEach((img, index) => {
+      if (!img.dataset.orig) img.dataset.orig = img.getAttribute("src") || "";
+      if (lettered) {
+        img.dataset.letter = `/api/read/manga-letter?key=${encodeURIComponent(record.letterKey)}&page=${index + 1}&v=${encodeURIComponent(`${record.letterVersion || "bubble-v4"}-${record.trVersion || "ar-manga-v6"}`)}`;
+        img.src = img.dataset.letter;
+      }
+    });
+    for (const page of record.pages || []) {
+      const host = document.querySelector(`[data-tr-page="${page.page}"]`);
+      if (!host) continue;
+      // Lettered pages already carry the Arabic inside the bubbles.
+      if (lettered) { host.hidden = true; shown += (page.lines || []).filter((line) => line.ar).length; continue; }
+      const lines = (page.lines || []).filter((line) => line.ar);
+      if (!lines.length) { host.hidden = true; continue; }
+      host.innerHTML = lines.map((line) => `<p>${esc(line.ar)}</p>`).join("");
+      host.hidden = false;
+      shown += lines.length;
+    }
+    applied = true;
+    btn.hidden = true;
+    if (redo) redo.hidden = false;
+    if (orig) {
+      orig.hidden = !lettered;
+      showingOriginal = false;
+      orig.textContent = "عرض الأصل";
+    }
+    if (!shown) setStatus("لم يتم العثور على حوار قابل للترجمة في هذا الفصل.", true);
+  };
+
+  const progressText = (progress) => {
+    if (!progress) return "جارٍ تجهيز الترجمة…";
+    if (progress.phase === "ocr") return `جارٍ قراءة نص الصفحات (OCR)… ${progress.done || 0} من ${progress.total || "?"} صفحة`;
+    if (progress.phase === "translate") return `جارٍ ترجمة الحوار إلى العربية… ${progress.done || 0} من ${progress.total || "?"} سطر`;
+    if (progress.phase === "letter") return `جارٍ وضع العربية داخل الفقاعات… ${progress.done || 0} من ${progress.total || "?"} صفحة`;
+    return "جارٍ تجهيز الترجمة…";
+  };
+
+  const poll = async (jobId) => {
+    const startedAt = Date.now();
+    while (Date.now() - startedAt < 20 * 60 * 1000) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      const response = await fetch(`/api/read/translate-manga/status?jobId=${encodeURIComponent(jobId)}`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || "تعذر متابعة الترجمة. حاول مرة أخرى.");
+      if (data.status === "complete" && data.translation) return data.translation;
+      if (data.status === "error") throw new Error(data.error?.message || "تعذرت الترجمة. حاول مرة أخرى.");
+      setStatus(progressText(data.progress));
+    }
+    throw new Error("استغرقت الترجمة وقتاً أطول من المتوقع. يمكنك المحاولة مرة أخرى.");
+  };
+
+  const run = async (force = false) => {
+    if (busy) return;
+    if (!force) {
+      const saved = readCache();
+      if (saved) { apply(saved); setStatus("تم تحميل الترجمة المحفوظة."); return; }
+    }
+    setBusy(true);
+    setStatus("جارٍ بدء الترجمة… فصل كامل قد يستغرق بضع دقائق (قراءة الصفحات ثم الترجمة).");
+    try {
+      const response = await fetch("/api/read/translate-manga", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind, source, id, chapter, force }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || "تعذرت الترجمة. حاول مرة أخرى.");
+      const record = data.status === "complete" && data.translation ? data.translation : await poll(data.jobId);
+      saveCache(record);
+      apply(record);
+      setStatus(data.cached ? "تم تحميل الترجمة المحفوظة." : "اكتملت ترجمة الفصل.");
+      setTimeout(() => { if (!busy) setStatus(""); }, 4000);
+    } catch (error) {
+      setStatus(error?.message || "تعذرت الترجمة. حاول مرة أخرى.", true);
+      if (!applied) btn.textContent = "إعادة المحاولة";
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  btn.addEventListener("click", () => run(false));
+  if (redo) redo.addEventListener("click", () => run(true));
+  if (orig) orig.addEventListener("click", () => {
+    showingOriginal = !showingOriginal;
+    document.querySelectorAll(".manga-page img").forEach((img) => {
+      if (showingOriginal && img.dataset.orig) img.src = img.dataset.orig;
+      else if (!showingOriginal && img.dataset.letter) img.src = img.dataset.letter;
+    });
+    orig.textContent = showingOriginal ? "عرض الترجمة" : "عرض الأصل";
+  });
+}
+
 async function viewReadContent(params) {
   const kind = params.get("kind") || "novel";
   const source = params.get("source") || (kind === "classic" ? "gutenberg" : "novelphoenix");
@@ -4186,10 +4616,87 @@ async function viewReadContent(params) {
     app.innerHTML = `<div class="wrap"><div class="empty"><h2>Couldn't load this chapter</h2><p>${esc(error.message)}</p><a class="btn btn--ghost" href="#/read">Back to Read</a></div></div>`;
     return;
   }
-  const chapters = info?.chapters || [];
+  let chapters = info?.chapters || [];
+  const lang = params.get("lang") || (source === "shamela" || source === "mangaswat" || source === "mangalek" ? "ar" : "en");
+  const totalChapterPages = Math.max(1, Number(info?.chapterPages) || 1);
+  const chapterPageSize = Math.max(0, Number(info?.chapterPageSize) || 0);
+  const moreChapterPages = totalChapterPages > 1;
+  const fetchedChapterPages = new Set([Number(info?.chapterPage) || 1]);
+  const mergeChapters = (rows) => {
+    let added = false;
+    for (const row of rows || []) {
+      if (!chapters.some((c) => String(c.id) === String(row.id))) { chapters.push(row); added = true; }
+    }
+    if (added && chapters.every((row) => Number.isFinite(Number(row.number ?? row.id)))) {
+      chapters.sort((a, b) => Number(a.number ?? a.id) - Number(b.number ?? b.id));
+    }
+    return added;
+  };
+  const pullChapterPages = async (pages) => {
+    const wanted = [...new Set(pages)].filter((p) => p >= 1 && p <= totalChapterPages && !fetchedChapterPages.has(p));
+    for (let i = 0; i < wanted.length; i += 6) {
+      const batch = wanted.slice(i, i + 6);
+      batch.forEach((p) => fetchedChapterPages.add(p));
+      const results = await Promise.all(batch.map((page) => readerCall("chapters", { kind, source, id, page, lang })
+        .then((data) => data?.chapters || [])
+        .catch(() => { fetchedChapterPages.delete(page); return []; })));
+      results.forEach(mergeChapters);
+    }
+  };
+  // Info carries chapter page 1 only. For long novels jump straight to the
+  // page that should hold this chapter (plus its neighbours) instead of
+  // walking every page from the start; fall back to a scan if numbering
+  // does not line up with the page size.
+  const chapterNeighborsReady = () => {
+    const row = chapters.find((item) => String(item.id) === String(chapter));
+    if (!row) return false;
+    const at = chapters.indexOf(row);
+    if (at > 0 && at < chapters.length - 1) return true;
+    const number = Number(row.number ?? row.id);
+    if (!Number.isFinite(number)) return at > 0 && at < chapters.length - 1;
+    const known = chapters.map((item) => Number(item.number ?? item.id));
+    const first = Math.min(...known);
+    const total = Number(info?.chapterCount) || 0;
+    const prevReady = at > 0 || number <= first || number <= 1;
+    const nextReady = at < chapters.length - 1 || (total > 0 && number >= total);
+    return prevReady && nextReady;
+  };
+  if (moreChapterPages && !chapterNeighborsReady()) {
+    const chapterNumber = Number(chapter);
+    if (chapterPageSize && /^\d+(?:\.\d+)?$/.test(String(chapter)) && Number.isFinite(chapterNumber) && chapterNumber > 0) {
+      const estimate = Math.max(1, Math.min(totalChapterPages, Math.ceil(chapterNumber / chapterPageSize)));
+      await pullChapterPages([estimate - 1, estimate, estimate + 1]);
+    }
+    let scanPage = 2;
+    while (moreChapterPages && !chapterNeighborsReady() && scanPage <= totalChapterPages) {
+      const batch = [];
+      while (scanPage <= totalChapterPages && batch.length < 6) {
+        if (!fetchedChapterPages.has(scanPage)) batch.push(scanPage);
+        scanPage += 1;
+      }
+      if (!batch.length) break;
+      const before = fetchedChapterPages.size;
+      await pullChapterPages(batch);
+      if (fetchedChapterPages.size === before) break;
+    }
+  }
+  let nextChapterPage = 2;
+  while (nextChapterPage <= totalChapterPages && fetchedChapterPages.has(nextChapterPage)) nextChapterPage += 1;
   const index = chapters.findIndex((row) => String(row.id) === String(chapter));
-  const prev = index > 0 ? chapters[index - 1] : null;
-  const next = index >= 0 && index < chapters.length - 1 ? chapters[index + 1] : null;
+  const numericChapters = chapters.length > 0 && chapters.every((row) => Number.isFinite(Number(row.number ?? row.id)));
+  const currentNumber = index >= 0 ? Number(chapters[index].number ?? chapters[index].id) : NaN;
+  let prev = index > 0 ? chapters[index - 1] : null;
+  let next = index >= 0 && index < chapters.length - 1 ? chapters[index + 1] : null;
+  if (index >= 0 && numericChapters && Number.isFinite(currentNumber)) {
+    if (!prev) {
+      const earlier = chapters.filter((row) => Number(row.number ?? row.id) < currentNumber);
+      if (earlier.length) prev = earlier[earlier.length - 1];
+    }
+    if (!next) {
+      const later = chapters.filter((row) => Number(row.number ?? row.id) > currentNumber);
+      if (later.length) next = later[0];
+    }
+  }
   const detailHref = `#/read/${kind === "manga" || kind === "comic" ? "manga" : "book"}?kind=${encodeURIComponent(kind)}&source=${encodeURIComponent(source)}&id=${encodeURIComponent(id)}`;
   const chapterHref = (row) => `#/read/${kind === "manga" || kind === "comic" ? "view" : "chapter"}?kind=${encodeURIComponent(kind)}&source=${encodeURIComponent(source)}&id=${encodeURIComponent(id)}&chapter=${encodeURIComponent(row.id)}`;
   rememberRead({
@@ -4197,7 +4704,8 @@ async function viewReadContent(params) {
     chapter, chapterTitle: content.title || `Chapter ${chapter}`, total: info?.chapterCount || chapters.length,
   });
   const isManga = kind === "manga" || kind === "comic";
-  const isNovel = kind === "novel" && source === "novelphoenix";
+  const isNovel = kind === "novel";
+  const canTranslateManga = isManga && !["mangalek", "mangaswat"].includes(source) && (content.images || []).length > 0;
   const pages = content.images || [];
   const displayTitle = cleanChapterTitle(content.title, info?.title);
   const translationTools = isNovel ? `
@@ -4214,13 +4722,48 @@ async function viewReadContent(params) {
     </div>` : "";
   app.innerHTML = `
     <div class="reader-shell">
+      <div class="reader-chrome">
       <header class="reader-top wrap">
         <a class="reader-back" href="${detailHref}">← Back to ${isManga ? "series" : "book"}</a>
         <div class="reader-top__title"><span>${esc(info?.title || content.title || "")}</span><strong>${esc(displayTitle || `Chapter ${chapter}`)}</strong></div>
         <div class="reader-nav">${prev ? `<a href="${chapterHref(prev)}">Previous</a>` : ""}${next ? `<a href="${chapterHref(next)}">Next</a>` : ""}</div>
       </header>
       <div class="reader-progress" id="readerProgress" aria-hidden="true"><i></i></div>
-      ${isManga ? `<div class="manga-pages" data-source="${esc(info?.url || "")}">${pages.map((image, i) => `<img src="${readImage(image, 860)}" alt="Page ${i + 1}" loading="${i < 2 ? "eager" : "lazy"}" decoding="async" />`).join("") || `<div class="empty"><h2>No pages returned</h2><p>This chapter may only be available on the publisher's site.</p>${info?.url ? `<a class="btn btn--ghost" href="${esc(info.url)}" target="_blank" rel="noopener">Open source</a>` : ""}</div>`}</div>` :
+      <div class="reader-bar wrap" id="readerBar">
+        ${isManga ? `
+          <button type="button" data-reader-mode="strip">Webtoon</button>
+          <button type="button" data-reader-mode="page">Page</button>
+          <button type="button" data-reader-width="comfort">Comfort</button>
+          <button type="button" data-reader-width="wide">Wide</button>
+          <button type="button" data-reader-width="full">Full</button>
+          <button type="button" id="readerFit">Fit height</button>
+          <button type="button" id="readerGap">Gaps</button>
+          <label class="reader-bright">Light <input id="readerBright" type="range" min="55" max="100" step="5" aria-label="Page brightness" /></label>` : `
+          <button type="button" id="readerFontDown" aria-label="Smaller text">A−</button>
+          <button type="button" id="readerFontUp" aria-label="Larger text">A+</button>
+          <button type="button" id="readerLeading">Spacing</button>
+          <button type="button" id="readerTheme">Paper</button>`}
+        <button type="button" id="readerAuto">Auto</button>
+        <button type="button" id="readerChaptersBtn">Chapters</button>
+        <button type="button" id="readerImmersive">Focus</button>
+        ${isManga ? `<label class="reader-bar__count">Page <input class="reader-pagejump" id="readerPageJump" inputmode="numeric" aria-label="Jump to page" /> <span id="readerPageCount">/ ${pages.length}</span></label>` : `<span class="reader-bar__count" id="readerPageCount">0%</span>`}
+      </div>
+      </div>
+      <div class="reader-chapters-scrim" id="readerChaptersScrim" hidden></div>
+      <aside class="reader-chapters" id="readerChapters" hidden>
+        <div class="reader-chapters__head"><strong>Chapters</strong><button type="button" id="readerChaptersClose">Close</button></div>
+        <input id="readerChapterFilter" placeholder="Filter chapters…" aria-label="Filter chapters" />
+        <div class="reader-chapters__list">${chapters.map((row) => `<a href="${chapterHref(row)}" data-title="${esc(`${row.title || ""} ${row.number || ""} ${row.id}`.toLowerCase())}" class="${String(row.id) === String(chapter) ? "is-current" : ""}"><span dir="auto">${esc(row.title || `Chapter ${row.number || row.id}`)}</span><small>${esc(String(row.number ?? ""))}</small></a>`).join("")}</div>
+      </aside>
+      <button class="reader-exit" id="readerExit" type="button" hidden>Show controls</button>
+      ${isManga ? `${canTranslateManga ? `<div class="reader-tools reader-tools--manga wrap" id="mangaTrTools">
+        <div class="reader-tools__actions">
+          <button class="btn btn--ghost btn--sm" id="mangaTrBtn" type="button" lang="ar">ترجمة الفصل إلى العربية</button>
+          <button class="text-link" id="mangaTrRedo" type="button" lang="ar" hidden>إعادة الترجمة</button>
+          <button class="text-link" id="mangaTrOrig" type="button" lang="ar" hidden>عرض الأصل</button>
+        </div>
+        <p class="reader-tools__status" id="mangaTrStatus" role="status" aria-live="polite"></p>
+      </div>` : ""}<div class="manga-pages" data-source="${esc(info?.url || "")}">${pages.map((image, i) => `<figure class="manga-page"><img src="${readImage(image, 1400)}" alt="Page ${i + 1}" loading="${i < 2 ? "eager" : "lazy"}" decoding="async" /><figcaption class="manga-tr" data-tr-page="${i + 1}" lang="ar" dir="rtl" hidden></figcaption></figure>`).join("") || `<div class="empty"><h2>No pages returned</h2><p>This chapter may only be available on the publisher's site.</p>${info?.url ? `<a class="btn btn--ghost" href="${esc(info.url)}" target="_blank" rel="noopener">Open source</a>` : ""}</div>`}</div>` :
         `<article class="reader-body wrap"><h1>${esc(displayTitle || `Chapter ${chapter}`)}</h1>${translationTools}<div id="chapterView" class="reader-prose" lang="en" dir="ltr">${readChapterHtml(content)}</div></article>`}
       <footer class="reader-bottom wrap">
         ${prev ? `<a class="btn btn--ghost btn--sm" href="${chapterHref(prev)}">← Previous</a>` : "<span></span>"}
@@ -4228,16 +4771,409 @@ async function viewReadContent(params) {
         ${next ? `<a class="btn btn--sm" href="${chapterHref(next)}">Next →</a>` : "<span></span>"}
       </footer>
     </div>`;
-  if (isNovel) wireChapterTranslation({ content, id, chapter, displayTitle });
-  window.scrollTo({ top: 0, behavior: "auto" });
-  if (next && !isManga) {
+  if (isNovel) wireChapterTranslation({ content, source, id, chapter, displayTitle });
+  if (canTranslateManga) wireMangaTranslation({ kind, source, id, chapter });
+  wireReader({ kind, source, id, chapter, isManga, pages: pages.length, prev, next, chapterHref });
+  // NovelPhoenix pages are small (100); keep pre-filling its chapter drawer
+  // in the background. Other novel sources page 50-100 at a time and can
+  // have 60+ pages — don't hammer them with 60 sequential requests here.
+  if (source === "novelphoenix" && totalChapterPages >= nextChapterPage) {
+    fillReaderChapterList({ kind, source, id, lang, chapter, chapterHref, startPage: nextChapterPage, totalPages: totalChapterPages });
+  }
+  if (next) {
     const warmNext = () => {
-      const lang = params.get("lang") || (source === "shamela" || source === "mangaswat" || source === "mangalek" ? "ar" : "en");
       readerCall("content", { kind, source, id, chapter: next.id, lang }).catch(() => {});
     };
     if (window.requestIdleCallback) window.requestIdleCallback(warmNext, { timeout: 1200 });
     else setTimeout(warmNext, 700);
   }
+}
+
+const READER_PREFS = "abyss:reader:v1";
+const READER_POS = "abyss:reader-pos:v1";
+let readerKeyHandler = null;
+let readerScrollHandler = null;
+let readerAutoTimer = 0;
+
+function readerPrefs() {
+  const defaults = {
+    width: "full", gap: false, font: 0, mode: "strip", fit: "width",
+    bright: 100, auto: false, leading: 0, theme: "night", webtoon: true,
+  };
+  try {
+    const stored = JSON.parse(localStorage.getItem(READER_PREFS) || "{}");
+    if (!stored.webtoon) {
+      const migrated = { ...defaults, ...stored, width: "full", gap: false, mode: stored.mode === "page" ? "page" : "strip", webtoon: true };
+      localStorage.setItem(READER_PREFS, JSON.stringify(migrated));
+      return migrated;
+    }
+    return { ...defaults, ...stored };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveReaderPrefs(prefs) {
+  localStorage.setItem(READER_PREFS, JSON.stringify(prefs));
+}
+
+function applyReaderPrefs(prefs) {
+  document.body.classList.toggle("reader-wide", prefs.width === "wide");
+  document.body.classList.toggle("reader-full", prefs.width === "full");
+  document.body.classList.toggle("reader-gap", Boolean(prefs.gap));
+  document.body.classList.toggle("reader-paged", prefs.mode === "page");
+  document.body.classList.toggle("reader-fit-height", prefs.fit === "height");
+  document.body.classList.toggle("reader-paper", prefs.theme === "paper");
+  document.body.classList.remove("reader-font-1", "reader-font-2", "reader-font-n1", "reader-lead-tight", "reader-lead-loose");
+  if (prefs.font === 1) document.body.classList.add("reader-font-1");
+  if (prefs.font >= 2) document.body.classList.add("reader-font-2");
+  if (prefs.font < 0) document.body.classList.add("reader-font-n1");
+  if (prefs.leading < 0) document.body.classList.add("reader-lead-tight");
+  if (prefs.leading > 0) document.body.classList.add("reader-lead-loose");
+  document.documentElement.style.setProperty("--reader-bright", String(Math.max(0.55, Math.min(1, (Number(prefs.bright) || 100) / 100))));
+  document.querySelectorAll("[data-reader-width]").forEach((btn) => btn.classList.toggle("is-on", btn.dataset.readerWidth === prefs.width));
+  document.querySelectorAll("[data-reader-mode]").forEach((btn) => btn.classList.toggle("is-on", btn.dataset.readerMode === prefs.mode));
+  document.getElementById("readerGap")?.classList.toggle("is-on", Boolean(prefs.gap));
+  document.getElementById("readerFit")?.classList.toggle("is-on", prefs.fit === "height");
+  document.getElementById("readerAuto")?.classList.toggle("is-on", Boolean(prefs.auto));
+  document.getElementById("readerTheme")?.classList.toggle("is-on", prefs.theme === "paper");
+  document.getElementById("readerLeading")?.classList.toggle("is-on", Boolean(prefs.leading));
+  const bright = document.getElementById("readerBright");
+  if (bright) bright.value = String(prefs.bright || 100);
+  document.querySelector(".manga-pages")?.classList.toggle("is-paged", prefs.mode === "page");
+}
+
+function readerPosKey(kind, source, id, chapter) {
+  return `${kind}:${source}:${id}:${chapter}`;
+}
+
+function readerChapterLink(row, chapter, chapterHref) {
+  return `<a href="${chapterHref(row)}" data-title="${esc(`${row.title || ""} ${row.number || ""} ${row.id}`.toLowerCase())}" class="${String(row.id) === String(chapter) ? "is-current" : ""}"><span dir="auto">${esc(row.title || `Chapter ${row.number || row.id}`)}</span><small>${esc(String(row.number ?? ""))}</small></a>`;
+}
+
+async function fillReaderChapterList({ kind, source, id, lang, chapter, chapterHref, startPage, totalPages }) {
+  const list = document.querySelector("#readerChapters .reader-chapters__list");
+  if (!list || !totalPages) return;
+  const seen = new Set([...list.querySelectorAll("a")].map((link) => link.getAttribute("href")));
+  for (let page = startPage; page <= totalPages; page += 1) {
+    if (!document.querySelector(".reader-shell")) return;
+    try {
+      const data = await readerCall("chapters", { kind, source, id, page, lang });
+      for (const row of data.chapters || []) {
+        const href = chapterHref(row);
+        if (seen.has(href)) continue;
+        seen.add(href);
+        list.insertAdjacentHTML("beforeend", readerChapterLink(row, chapter, chapterHref));
+      }
+      document.getElementById("readerChapterFilter")?.dispatchEvent(new Event("input"));
+    } catch { break; }
+  }
+}
+
+function wireReader({ kind, source, id, chapter, isManga, pages, prev, next, chapterHref }) {
+  document.body.classList.add("is-reading");
+  const prefs = readerPrefs();
+  applyReaderPrefs(prefs);
+  const posKey = readerPosKey(kind, source, id, chapter);
+  let savedRatio = 0;
+  try {
+    const raw = JSON.parse(localStorage.getItem(READER_POS) || "{}")[posKey];
+    const value = typeof raw === "number" ? raw : Number(raw?.r || 0);
+    savedRatio = value > 0 && value <= 1 ? value : 0;
+  } catch {}
+
+  const setImmersive = (on) => {
+    document.body.classList.toggle("is-immersive", on);
+    const exit = document.getElementById("readerExit");
+    if (exit) exit.hidden = !on;
+  };
+
+  let pageIndex = Math.max(1, Math.round((savedRatio || 0) * Math.max(pages - 1, 1)) + (savedRatio > 0.01 ? 0 : 1));
+  if (savedRatio <= 0.01) pageIndex = 1;
+  const pageFigures = () => [...document.querySelectorAll(".manga-page")];
+  const showPaged = (num) => {
+    const figures = pageFigures();
+    if (!figures.length) return;
+    pageIndex = Math.max(1, Math.min(figures.length, num));
+    figures.forEach((figure, index) => figure.classList.toggle("is-active", index === pageIndex - 1));
+    const img = figures[pageIndex - 1]?.querySelector("img");
+    if (img) img.loading = "eager";
+    const ahead = figures[pageIndex]?.querySelector("img");
+    if (ahead) ahead.loading = "eager";
+    window.scrollTo({ top: 0, behavior: "auto" });
+  };
+  const syncMode = () => {
+    applyReaderPrefs(prefs);
+    if (isManga && prefs.mode === "page") showPaged(pageIndex);
+  };
+
+  document.querySelectorAll("[data-reader-width]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      prefs.width = btn.dataset.readerWidth;
+      saveReaderPrefs(prefs);
+      applyReaderPrefs(prefs);
+    });
+  });
+  document.querySelectorAll("[data-reader-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (prefs.mode !== "page") pageIndex = Number(document.getElementById("readerPageJump")?.value || 1);
+      prefs.mode = btn.dataset.readerMode;
+      if (prefs.mode === "page") {
+        clearInterval(readerAutoTimer);
+        readerAutoTimer = 0;
+      }
+      saveReaderPrefs(prefs);
+      syncMode();
+      if (prefs.mode !== "page") goToPage(pageIndex);
+    });
+  });
+  document.getElementById("readerGap")?.addEventListener("click", () => {
+    prefs.gap = !prefs.gap;
+    saveReaderPrefs(prefs);
+    applyReaderPrefs(prefs);
+  });
+  document.getElementById("readerFit")?.addEventListener("click", () => {
+    prefs.fit = prefs.fit === "height" ? "width" : "height";
+    saveReaderPrefs(prefs);
+    applyReaderPrefs(prefs);
+  });
+  document.getElementById("readerBright")?.addEventListener("input", (event) => {
+    prefs.bright = Number(event.target.value) || 100;
+    saveReaderPrefs(prefs);
+    applyReaderPrefs(prefs);
+  });
+  document.getElementById("readerFontDown")?.addEventListener("click", () => {
+    prefs.font = Math.max(-1, (prefs.font || 0) - 1);
+    saveReaderPrefs(prefs);
+    applyReaderPrefs(prefs);
+  });
+  document.getElementById("readerFontUp")?.addEventListener("click", () => {
+    prefs.font = Math.min(2, (prefs.font || 0) + 1);
+    saveReaderPrefs(prefs);
+    applyReaderPrefs(prefs);
+  });
+  document.getElementById("readerLeading")?.addEventListener("click", () => {
+    prefs.leading = prefs.leading === 1 ? -1 : prefs.leading === -1 ? 0 : 1;
+    saveReaderPrefs(prefs);
+    applyReaderPrefs(prefs);
+  });
+  document.getElementById("readerTheme")?.addEventListener("click", () => {
+    prefs.theme = prefs.theme === "paper" ? "night" : "paper";
+    saveReaderPrefs(prefs);
+    applyReaderPrefs(prefs);
+  });
+
+  const panel = document.getElementById("readerChapters");
+  const scrim = document.getElementById("readerChaptersScrim");
+  const openPanel = (on) => {
+    if (panel) panel.hidden = !on;
+    if (scrim) scrim.hidden = !on;
+    if (on) panel?.querySelector("a.is-current")?.scrollIntoView({ block: "center" });
+  };
+  document.getElementById("readerChaptersBtn")?.addEventListener("click", () => openPanel(panel?.hidden));
+  document.getElementById("readerChaptersClose")?.addEventListener("click", () => openPanel(false));
+  scrim?.addEventListener("click", () => openPanel(false));
+  document.getElementById("readerChapterFilter")?.addEventListener("input", (event) => {
+    const q = event.target.value.trim().toLowerCase();
+    panel?.querySelectorAll("a").forEach((link) => { link.hidden = Boolean(q) && !link.dataset.title.includes(q); });
+  });
+  document.getElementById("readerImmersive")?.addEventListener("click", () => setImmersive(true));
+  document.getElementById("readerExit")?.addEventListener("click", () => setImmersive(false));
+
+  const jump = document.getElementById("readerPageJump");
+  const goToPage = (num) => {
+    if (prefs.mode === "page") {
+      showPaged(num);
+      paintPage();
+      return;
+    }
+    const page = document.querySelectorAll(".manga-pages img")[num - 1];
+    if (page) page.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  const stopAuto = () => {
+    prefs.auto = false;
+    clearInterval(readerAutoTimer);
+    readerAutoTimer = 0;
+    saveReaderPrefs(prefs);
+    applyReaderPrefs(prefs);
+  };
+  const startAuto = () => {
+    clearInterval(readerAutoTimer);
+    if (!prefs.auto || (isManga && prefs.mode === "page")) return;
+    readerAutoTimer = setInterval(() => {
+      const max = document.documentElement.scrollHeight - window.innerHeight;
+      if (window.scrollY >= max - 2) {
+        stopAuto();
+        return;
+      }
+      window.scrollBy({ top: 2, behavior: "auto" });
+    }, 30);
+  };
+  document.getElementById("readerAuto")?.addEventListener("click", () => {
+    prefs.auto = !prefs.auto;
+    saveReaderPrefs(prefs);
+    applyReaderPrefs(prefs);
+    if (prefs.auto) startAuto();
+    else stopAuto();
+  });
+  document.querySelector(".manga-pages")?.addEventListener("click", (event) => {
+    if (prefs.mode !== "page" || event.target.closest("button, a")) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    const goingNext = event.clientX > rect.left + rect.width / 2;
+    goToPage(pageIndex + (goingNext ? 1 : -1));
+  });
+  window.addEventListener("wheel", () => { if (prefs.auto) stopAuto(); }, { passive: true });
+  jump?.addEventListener("change", () => {
+    const num = Math.max(1, Math.min(pages, Math.floor(Number(jump.value) || 1)));
+    jump.value = String(num);
+    goToPage(num);
+  });
+
+  const showRetry = (img) => {
+    const host = img.closest(".manga-page") || img.parentElement;
+    if (!host || host.querySelector(".manga-retry")) return;
+    img.hidden = true;
+    const box = document.createElement("div");
+    box.className = "manga-retry";
+    box.innerHTML = `<span>This page failed to load.</span><button type="button">Retry</button>`;
+    box.querySelector("button").addEventListener("click", () => {
+      box.remove();
+      img.hidden = false;
+      const url = new URL(img.currentSrc || img.src, location.origin);
+      url.searchParams.set("retry", String(Date.now()));
+      img.src = url.pathname + url.search;
+    });
+    host.appendChild(box);
+  };
+  document.querySelectorAll(".manga-pages img").forEach((img) => {
+    img.addEventListener("error", () => showRetry(img));
+    if (img.complete && img.naturalWidth === 0) showRetry(img);
+  });
+
+  const paintPage = () => {
+    const count = document.getElementById("readerPageCount");
+    if (!isManga) {
+      const max = document.documentElement.scrollHeight - window.innerHeight;
+      const pct = max > 0 ? Math.round((window.scrollY / max) * 100) : 0;
+      if (count) count.textContent = `${pct}%`;
+      return;
+    }
+    const imgs = [...document.querySelectorAll(".manga-pages img")];
+    if (!imgs.length) return;
+    let current = 1;
+    if (prefs.mode === "page") current = pageIndex;
+    else {
+      imgs.forEach((img, index) => {
+        const rect = img.getBoundingClientRect();
+        if (rect.height < 8) return;
+        if (rect.top < window.innerHeight * 0.45) current = index + 1;
+      });
+      pageIndex = current;
+    }
+    if (count) count.textContent = `/ ${imgs.length}`;
+    if (jump && document.activeElement !== jump) jump.value = String(current);
+  };
+
+  let saveTimer = 0;
+  let restoring = savedRatio > 0.01;
+  const onScroll = () => {
+    paintPage();
+    if (restoring) return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      try {
+        const max = document.documentElement.scrollHeight - window.innerHeight;
+        const all = JSON.parse(localStorage.getItem(READER_POS) || "{}");
+        const ratio = prefs.mode === "page"
+          ? (pages > 1 ? (pageIndex - 1) / (pages - 1) : 0)
+          : (max > 0 ? Math.min(1, Math.max(0, window.scrollY / max)) : 0);
+        all[posKey] = { r: ratio };
+        const keys = Object.keys(all);
+        if (keys.length > 80) delete all[keys[0]];
+        localStorage.setItem(READER_POS, JSON.stringify(all));
+      } catch {}
+    }, 250);
+  };
+  if (readerScrollHandler) window.removeEventListener("scroll", readerScrollHandler);
+  readerScrollHandler = onScroll;
+  window.addEventListener("scroll", onScroll, { passive: true });
+
+  if (readerKeyHandler) document.removeEventListener("keydown", readerKeyHandler);
+  readerKeyHandler = (event) => {
+    if (!document.querySelector(".reader-shell")) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.target?.closest?.("input, textarea, select, [contenteditable]")) return;
+    if (event.key === "Escape") {
+      if (document.body.classList.contains("is-immersive")) setImmersive(false);
+      else openPanel(false);
+      return;
+    }
+    if (event.key === "f" || event.key === "F") {
+      event.preventDefault();
+      setImmersive(!document.body.classList.contains("is-immersive"));
+      return;
+    }
+    if (event.key === "c" || event.key === "C") {
+      event.preventDefault();
+      openPanel(panel?.hidden);
+      return;
+    }
+    if (event.key === " " && !event.shiftKey) {
+      if (event.target?.closest?.("button, a")) return;
+      event.preventDefault();
+      if (prefs.mode === "page") goToPage(pageIndex + 1);
+      else window.scrollBy({ top: Math.round(window.innerHeight * 0.9), behavior: "smooth" });
+      return;
+    }
+    if (prefs.mode === "page" && (event.key === "ArrowDown" || event.key === "ArrowRight")) {
+      event.preventDefault();
+      goToPage(pageIndex + 1);
+      return;
+    }
+    if (prefs.mode === "page" && (event.key === "ArrowUp" || event.key === "ArrowLeft")) {
+      event.preventDefault();
+      goToPage(pageIndex - 1);
+      return;
+    }
+    if ((event.key === "ArrowRight" || event.key === "n") && next) {
+      event.preventDefault();
+      location.hash = chapterHref(next);
+    }
+    if ((event.key === "ArrowLeft" || event.key === "p") && prev) {
+      event.preventDefault();
+      location.hash = chapterHref(prev);
+    }
+  };
+  document.addEventListener("keydown", readerKeyHandler);
+
+  const applyRatio = () => {
+    if (isManga && prefs.mode === "page") {
+      showPaged(savedRatio > 0.01 ? Math.round(savedRatio * Math.max(pages - 1, 1)) + 1 : 1);
+      paintPage();
+      return;
+    }
+    const max = document.documentElement.scrollHeight - window.innerHeight;
+    if (savedRatio > 0.01 && max > 0) window.scrollTo({ top: Math.round(max * savedRatio), behavior: "auto" });
+    else window.scrollTo({ top: 0, behavior: "auto" });
+    paintPage();
+  };
+  const stopRestore = () => { restoring = false; };
+  window.addEventListener("wheel", stopRestore, { once: true, passive: true });
+  window.addEventListener("touchstart", stopRestore, { once: true, passive: true });
+  window.addEventListener("keydown", stopRestore, { once: true });
+  requestAnimationFrame(() => requestAnimationFrame(applyRatio));
+  document.querySelectorAll(".manga-pages img").forEach((img) => {
+    img.addEventListener("load", () => {
+      if (restoring) applyRatio();
+      else paintPage();
+    }, { once: true });
+  });
+  setTimeout(() => { restoring = false; paintPage(); }, 1800);
+  if (isManga && prefs.mode === "page") showPaged(pageIndex);
+  if (prefs.auto) startAuto();
+  document.querySelectorAll(".manga-pages img").forEach((img, index) => {
+    if (index < 4) img.loading = "eager";
+  });
 }
 
 async function viewCalendar() {
@@ -4286,16 +5222,153 @@ async function viewCalendar() {
   }
 }
 
+/* ---------------------------------------------------------- my list */
+
+function viewList(params = new URLSearchParams()) {
+  setPageMeta("My list", "Everything you saved on ABYSS");
+  const kind = ["movie", "series", "anime"].includes(params.get("kind")) ? params.get("kind") : "";
+  const sort = ["title", "year", "rating"].includes(params.get("sort")) ? params.get("sort") : "added";
+  const all = Object.values(getList()).map((it, i) => ({ ...it, at: it.at || i }));
+  const kindKey = (it) => kindOf(it).toLowerCase();
+  const items = all
+    .filter((it) => !kind || kindKey(it) === kind)
+    .sort({
+      added: (a, b) => b.at - a.at,
+      title: (a, b) => displayName(a.name).localeCompare(displayName(b.name)),
+      year: (a, b) => (Number(b.year) || 0) - (Number(a.year) || 0),
+      rating: (a, b) => (num(b.rating) || 0) - (num(a.rating) || 0),
+    }[sort]);
+  const count = (k) => all.filter((it) => !k || kindKey(it) === k).length;
+  const href = (next) => {
+    const q = new URLSearchParams();
+    const v = { kind, sort, ...next };
+    if (v.kind) q.set("kind", v.kind);
+    if (v.sort && v.sort !== "added") q.set("sort", v.sort);
+    return `#/list${q.toString() ? `?${q}` : ""}`;
+  };
+  const tab = (k, label) => (k && !count(k) && kind !== k) ? "" : `<a class="chip${kind === k ? " is-on" : ""}" href="${href({ kind: k })}"${kind === k ? ' aria-current="true"' : ""}>${label} <span class="chip__n">${count(k)}</span></a>`;
+
+  app.innerHTML = `
+    <div class="wrap">
+      <header class="pagehead">
+        <h1>My list</h1>
+        <p>${all.length ? `${all.length} saved ${all.length === 1 ? "title" : "titles"}. Saved on this device${syncCode() ? " and synced" : ""}.` : "Save titles with “Add to list” and they land here."}</p>
+      </header>
+      ${all.length ? `
+        <div class="resultsbar">
+          <div class="chips">${tab("", "All")}${tab("movie", "Movies")}${tab("series", "Series")}${tab("anime", "Anime")}</div>
+          <label class="resultsbar__sort">Sort
+            <select id="listSort" class="region">
+              ${[["added", "Recently added"], ["title", "Title A–Z"], ["year", "Newest"], ["rating", "Top rated"]]
+                .map(([v, l]) => `<option value="${v}"${v === sort ? " selected" : ""}>${l}</option>`).join("")}
+            </select>
+          </label>
+        </div>
+        ${items.length
+          ? `<div class="grid">${items.map((it) => `<div class="listcell">${card(it)}<button class="listcell__remove" type="button" data-id="${esc(it.id)}" aria-label="Remove ${esc(displayName(it.name))} from my list">Remove</button></div>`).join("")}</div>`
+          : `<div class="empty"><h2>Nothing here yet</h2><p>No ${esc(kind)} titles in your list.</p></div>`}`
+      : `<div class="empty">
+          <h2>Your list is empty</h2>
+          <p>Open any title and press “Add to list”. Can’t decide? Let ABYSS pick.</p>
+          <div class="empty__actions">
+            <a class="btn" href="#/surprise">Surprise me</a>
+            <a class="btn btn--ghost" href="#/browse/movie">Browse movies</a>
+          </div>
+        </div>`}
+    </div>`;
+
+  document.getElementById("listSort")?.addEventListener("change", (e) => { location.hash = href({ sort: e.target.value }); });
+  app.querySelectorAll(".listcell__remove").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const it = getList()[btn.dataset.id];
+      if (!it) return;
+      toggleList(it);
+      btn.closest(".listcell").remove();
+      toast(`Removed ${displayName(it.name)}`);
+      syncNow?.();
+      if (!Object.keys(getList()).length) viewList(params);
+    });
+  });
+}
+
+/* ---------------------------------------------------------- surprise */
+
+/* Pick a well-rated title at random and open it. #/surprise or #/surprise/anime.
+   Draws only from curated, already-cached charts (TMDB top/popular, AniList),
+   never from raw discovery pages, which carry adult documentaries. */
+const SURPRISE_ROWS = {
+  world: [["world_top_movies", "movie"], ["world_popular_movies", "movie"], ["world_top_tv", "series"], ["world_popular_tv", "series"], ["world_trending", "movie"]],
+  anime: [["anilist_popular", "series"], ["anilist_top", "series"], ["anilist_trending", "series"]],
+};
+const ADULT_WORDS = /\b(x-rated|porn|erotic|adult stars|sex)\b/i;
+
+async function surpriseMe(group = "") {
+  const g = group === "anime" ? "anime" : "world";
+  app.innerHTML = `<div class="wrap"><div class="read-loading"><span class="spinner"></span><p>Finding something good…</p></div></div>`;
+  try {
+    const lists = await Promise.all(SURPRISE_ROWS[g].map(([id, type]) => getCatalog({ id, type })));
+    const seen = new Set(Object.keys(readProgress()));
+    const pool = lists.flat().filter((it) => it.id && posterOf(it) && !seen.has(it.id) && !ADULT_WORDS.test(`${it.name} ${it.description || ""}`));
+    const good = pool.filter((it) => (num(it.rating) || 0) >= 7);
+    const from = good.length ? good : pool;
+    const pick = from[Math.floor(Math.random() * from.length)];
+    if (!pick) throw new Error("empty");
+    stash(pick);
+    location.replace(`#/title/${encodeURIComponent(pick.id)}`);
+  } catch {
+    app.innerHTML = `<div class="wrap"><div class="empty"><h2>Couldn’t pick a title</h2><p>The catalog didn’t answer. Try again in a moment.</p><div class="empty__actions"><a class="btn" href="#/surprise/${g}">Try again</a><a class="btn btn--ghost" href="#/">Home</a></div></div></div>`;
+  }
+}
+
+/* ---------------------------------------------------------- backup */
+
+function exportData() {
+  const data = {};
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k && k.startsWith("abyss")) data[k] = localStorage.getItem(k);
+  }
+  const blob = new Blob([JSON.stringify({ app: "abyss", version: 1, at: new Date().toISOString(), data }, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `abyss-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  toast("Backup saved");
+}
+
+function importData(file) {
+  if (!file) return;
+  file.text().then((text) => {
+    const parsed = JSON.parse(text);
+    if (parsed?.app !== "abyss" || typeof parsed.data !== "object") throw new Error("bad file");
+    let n = 0;
+    for (const [k, v] of Object.entries(parsed.data)) {
+      if (!/^abyss[:\w-]*/.test(k) || typeof v !== "string" || v.length > 2_000_000) continue;
+      localStorage.setItem(k, v);
+      n += 1;
+    }
+    toast(`Restored ${n} settings`);
+    setTimeout(() => location.reload(), 700);
+  }).catch(() => toast("That file isn’t an ABYSS backup"));
+}
+
 function openShortcuts() {
   if (document.getElementById("shortcuts")) return;
   const rows = [
     ["Ctrl / ⌘ + K", "Command palette"],
-    ["Space", "employment / Off"],
-    ["← / →", "presentation / 10 second delay"],
+    ["/", "Search titles"],
+    ["Space", "Play / pause"],
+    ["← / →", "Back / forward 10 seconds"],
     ["F", "Fullscreen"],
     ["M", "Mute"],
     ["P", "Picture in picture"],
     ["N", "Next episode"],
+    ["← / →", "Previous / next chapter in the reader"],
+    ["C", "Chapter list"],
+    ["F", "Focus mode in the reader"],
+    ["↑ / ↓", "Previous / next page in page mode"],
     ["?", "This list"],
     ["Esc", "Close"],
   ];
@@ -4334,7 +5407,18 @@ function parseHash() {
 
 async function route() {
   closeMenu();
-  document.body.classList.remove("is-novels");
+  document.body.classList.remove("is-novels", "is-reading", "is-immersive", "reader-wide", "reader-full", "reader-gap", "reader-font-1", "reader-font-2", "reader-font-n1", "reader-paged", "reader-fit-height", "reader-paper", "reader-lead-tight", "reader-lead-loose");
+  document.documentElement.style.removeProperty("--reader-bright");
+  clearInterval(readerAutoTimer);
+  readerAutoTimer = 0;
+  if (readerKeyHandler) {
+    document.removeEventListener("keydown", readerKeyHandler);
+    readerKeyHandler = null;
+  }
+  if (readerScrollHandler) {
+    window.removeEventListener("scroll", readerScrollHandler);
+    readerScrollHandler = null;
+  }
   clearTimeout(suggestTimer);
   suggestSeq += 1;
   closeSuggest();
@@ -4348,6 +5432,8 @@ async function route() {
     const [head, arg] = parts;
 
     if (head === "browse") {
+      // "Global" was folded into Movies and Series.
+      if (arg === "world") { location.replace(`#/browse/movie${location.hash.includes("?") ? `?${location.hash.split("?")[1]}` : ""}`); return; }
       const group = GROUPS[arg] ? arg : "movie";
       setActiveNav(group);
       return await viewBrowse(group);
@@ -4374,13 +5460,15 @@ async function route() {
     if (head === "sources") { setActiveNav(""); return await viewSources(); }
     if (head === "calendar") { setActiveNav("calendar"); return await viewCalendar(); }
     if (head === "history") { setActiveNav(""); return await viewHistory(); }
+    if (head === "list") { setActiveNav("list"); return viewList(params); }
+    if (head === "surprise") { setActiveNav(""); return await surpriseMe(arg); }
     if (head === "about") { setActiveNav(""); return await viewAbout(); }
 
     setActiveNav("home");
     await viewHome();
   } catch (err) {
     console.error(err);
-    app.innerHTML = `<div class="wrap"><div class="empty"><h2>Something went wrong</h2><p>${esc(err?.message || err)}</p><div class="read-detail__actions" style="justify-content:center;margin-top:16px"><button class="btn btn--sm" type="button" onclick="location.reload()">Try again</button><a class="btn btn--ghost btn--sm" href="#/">Back home</a></div></div></div>`;
+    app.innerHTML = `<div class="wrap"><div class="empty"><h2>Something went wrong</h2><p>${esc(err?.message || err)}</p><div class="read-detail__actions" style="justify-content:center;margin-top:16px"><button class="btn btn--sm" type="button" data-action="reload">Try again</button><a class="btn btn--ghost btn--sm" href="#/">Back home</a></div></div></div>`;
   }
 }
 
@@ -4403,6 +5491,7 @@ let suggestSeq = 0;
 let suggestItems = [];
 let suggestQuery = "";
 let suggestIndex = -1;
+const suggestMemo = new Map();
 
 function closeSuggest() {
   if (!suggestBox) return;
@@ -4415,13 +5504,68 @@ function closeSuggest() {
 function markSuggest() {
   suggestBox?.querySelectorAll(".suggest__row").forEach((b, i) => {
     b.classList.toggle("is-active", i === suggestIndex);
+    b.setAttribute("aria-selected", String(i === suggestIndex));
   });
+  if (suggestIndex >= 0) {
+    searchInput.setAttribute("aria-activedescendant", `sug-${suggestIndex}`);
+    suggestBox.querySelector(`#sug-${suggestIndex}`)?.scrollIntoView({ block: "nearest" });
+  } else searchInput.removeAttribute("aria-activedescendant");
 }
 
 function bindSuggest() {
   suggestBox?.querySelectorAll(".suggest__row").forEach((btn) => {
     btn.addEventListener("click", () => chooseSuggest(Number(btn.dataset.i)));
   });
+  suggestBox?.querySelectorAll(".suggest__del").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      removeRecent(btn.dataset.q);
+      renderRecent();
+      searchInput.focus();
+    });
+  });
+  suggestBox?.querySelector(".suggest__clear")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    try { localStorage.setItem(pk("recent"), "[]"); } catch {}
+    closeSuggest();
+    searchInput.focus();
+  });
+}
+
+/* Wrap the part of a title that matches the query in <mark>. Escapes everything. */
+function markMatch(text, query) {
+  const value = String(text || "");
+  const q = String(query || "").trim();
+  if (!q) return esc(value);
+  const at = value.toLowerCase().indexOf(q.toLowerCase());
+  if (at < 0) return esc(value);
+  return `${esc(value.slice(0, at))}<mark>${esc(value.slice(at, at + q.length))}</mark>${esc(value.slice(at + q.length))}`;
+}
+
+/* Scraped catalogs append junk to names ("Interstellar 2014 مترجم", "(2016) Movie").
+   Strip it for display and pull a missing year out of the name. */
+function cleanTitle(it) {
+  const original = displayName(it.name);
+  let year = String(it.year || "");
+  let name = original
+    .replace(/\s+(?:english\s+)?(?:movie|film)\s*$/i, "")
+    .replace(/\s+(?:مترجم|مترجمة|مدبلج|مدبلجة|اون لاين|أون لاين|كامل|كاملة|HD)(?=\s|$)/g, "");
+  const junk = name !== original;
+  // "(2016)" is always metadata; a bare trailing year only when junk followed it
+  // or it repeats the known year ("Blade Runner 2049" keeps its number).
+  name = name.replace(/\s*[([]((?:19|20)\d{2})[)\]]/, (m, y) => { year = year || y; return " "; });
+  name = name.replace(/\s+((?:19|20)\d{2})\s*$/, (m, y) => {
+    if (!junk && y !== year) return m;
+    year = year || y;
+    return "";
+  });
+  name = name.replace(/\s{2,}/g, " ").trim();
+  return { name: name || original, year };
+}
+
+function kindOf(it) {
+  if (it.group === "anime" || it.type === "anime") return "Anime";
+  return it.type === "series" ? "Series" : "Movie";
 }
 
 function renderRecent() {
@@ -4429,9 +5573,16 @@ function renderRecent() {
   if (!suggestBox || !recent.length) return closeSuggest();
   suggestItems = recent.map((q) => ({ query: q }));
   suggestIndex = -1;
+  searchInput.removeAttribute("aria-activedescendant");
   suggestBox.innerHTML =
-    `<div class="suggest__label">Recent searches</div>` +
-    recent.map((q, i) => `<button class="suggest__row suggest__row--q" data-i="${i}" type="button">${esc(q)}</button>`).join("");
+    `<div class="suggest__label"><span>Recent searches</span><button class="suggest__clear" type="button">Clear</button></div>` +
+    recent.map((q, i) => `<div class="suggest__item">
+        <button class="suggest__row suggest__row--q" id="sug-${i}" role="option" aria-selected="false" data-i="${i}" type="button">
+          <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l2.5 2"/></svg>
+          <span>${esc(q)}</span>
+        </button>
+        <button class="suggest__del" type="button" data-q="${esc(q)}" aria-label="Remove ${esc(q)} from recent searches">✕</button>
+      </div>`).join("");
   suggestBox.hidden = false;
   searchInput.setAttribute("aria-expanded", "true");
   bindSuggest();
@@ -4441,16 +5592,28 @@ function renderSuggest(items, query = "") {
   if (!suggestBox) return;
   if (!items.length && !query.trim()) return closeSuggest();
   suggestQuery = query || searchInput.value.trim();
-  const titles = items.slice(0, suggestQuery ? 6 : 8);
-  suggestItems = suggestQuery ? [{ query: suggestQuery, all: true }, ...titles] : titles;
+  // Several catalogs carry the same title: keep the first of each name + kind.
+  const seen = new Set();
+  const titles = items.filter((it) => {
+    const k = `${cleanTitle(it).name.toLowerCase()}|${kindOf(it)}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  }).slice(0, suggestQuery ? 6 : 8);
+  suggestItems = suggestQuery ? [...titles, { query: suggestQuery, all: true }] : titles;
   suggestIndex = -1;
+  searchInput.removeAttribute("aria-activedescendant");
+  const rowAttrs = (i) => `id="sug-${i}" role="option" aria-selected="false" data-i="${i}" type="button"`;
   suggestBox.innerHTML =
-    `${titles.length ? `<div class="suggest__label">Title</div>` : ""}` +
+    (titles.length ? `<div class="suggest__label"><span>Titles</span><kbd>↑ ↓ Enter</kbd></div>` : `<div class="suggest__label"><span>No quick matches</span></div>`) +
     suggestItems.map((it, i) => it.all
-      ? `<button class="suggest__row suggest__row--q" data-i="${i}" type="button">Show all results «${esc(it.query)}»</button>`
-      : `<button class="suggest__row" data-i="${i}" type="button">
-          <img src="${esc(cdnImg(posterOf(it), 92, 60))}" alt="" loading="lazy" />
-          <span><b>${esc(displayName(it.name))}</b><small>${esc([it.year, it.original && String(it.original).toLowerCase() !== String(it.name).toLowerCase() ? it.original : ""].filter(Boolean).join(" · "))}</small></span>
+      ? `<button class="suggest__row suggest__row--q suggest__row--all" ${rowAttrs(i)}>
+          <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16.5 16.5 21 21" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <span>See all results for “${esc(it.query)}”</span>
+        </button>`
+      : `<button class="suggest__row" ${rowAttrs(i)}>
+          <i class="suggest__thumb"><img src="${esc(cdnImg(posterOf(it), 92, 60))}" alt="" loading="lazy" /></i>
+          <span><b dir="auto">${markMatch(cleanTitle(it).name, suggestQuery)}</b><small>${esc([kindOf(it), cleanTitle(it).year, it.original && String(it.original).toLowerCase() !== String(it.name).toLowerCase() && !ARABIC.test(it.original) ? it.original : ""].filter(Boolean).join(" · "))}</small></span>
         </button>`).join("");
   suggestBox.hidden = false;
   searchInput.setAttribute("aria-expanded", "true");
@@ -4480,13 +5643,19 @@ searchInput.addEventListener("input", () => {
   const seq = suggestSeq;
   const query = searchInput.value.trim();
   if (query.length < 2) return renderRecent();
+  const key = query.toLowerCase();
+  // Typing back over a query you already saw answers instantly.
+  if (suggestMemo.has(key)) return renderSuggest(suggestMemo.get(key), query);
   suggestTimer = setTimeout(async () => {
     try {
       const d = await api(`/api/suggest?q=${encodeURIComponent(query)}`);
+      const items = (d.items || []).filter(kidSafe);
+      suggestMemo.set(key, items);
+      if (suggestMemo.size > 120) suggestMemo.delete(suggestMemo.keys().next().value);
       if (seq !== suggestSeq || searchInput.value.trim() !== query) return;
-      renderSuggest(d.items || [], query);
+      renderSuggest(items, query);
     } catch {}
-  }, 200);
+  }, 160);
 });
 
 searchInput.addEventListener("focus", () => {
@@ -4684,6 +5853,16 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "?") {
     e.preventDefault();
     openShortcuts();
+    return;
+  }
+  if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    if (getComputedStyle(searchForm).display === "none") {
+      document.body.classList.add("search-open");
+      mobileSearch?.setAttribute("aria-expanded", "true");
+    }
+    searchInput.focus();
+    searchInput.select();
     return;
   }
   const v = document.getElementById("video");
